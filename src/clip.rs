@@ -55,10 +55,10 @@ pub enum ClipPacket {
 }
 
 impl ClipPacket {
-    /// Text to place onto the local clipboard.
+    /// Text to place onto the local clipboard (bare OTP code when Auto-OTP matches).
     pub fn clipboard_text(&self) -> &str {
         match self {
-            Self::Clip { text, .. } => text,
+            Self::Clip { text, otp, .. } => otp.as_deref().unwrap_or(text),
             Self::Otp { otp, .. } => otp,
         }
     }
@@ -206,7 +206,12 @@ impl LoopGuard {
 }
 
 /// Apply an incoming `koyuki.clip` packet to the local OS clipboard while suppressing echo.
-pub fn apply_incoming_clip(packet: &ClipPacket, guard: &Arc<Mutex<LoopGuard>>) -> Result<()> {
+pub fn apply_incoming_clip(
+    packet: &ClipPacket,
+    from_name: &str,
+    from_node_id: &str,
+    guard: &Arc<Mutex<LoopGuard>>,
+) -> Result<()> {
     let target = packet.clipboard_text();
     if let Ok(mut g) = guard.lock() {
         g.record_remote(target, Instant::now());
@@ -214,9 +219,19 @@ pub fn apply_incoming_clip(packet: &ClipPacket, guard: &Arc<Mutex<LoopGuard>>) -
     let mut clipboard = Clipboard::new()?;
     clipboard.set_text(target.to_string())?;
     if let Some(otp) = packet.detected_otp() {
-        info!("Auto-OTP detected: {otp}");
+        info!(
+            from = %from_name,
+            node_id = %from_node_id,
+            otp = %otp,
+            "Auto-OTP received — copied code to clipboard"
+        );
     } else {
-        debug!("applied remote clipboard ({} bytes)", target.len());
+        info!(
+            from = %from_name,
+            node_id = %from_node_id,
+            bytes = target.len(),
+            "clipboard synced from peer"
+        );
     }
     Ok(())
 }
@@ -265,13 +280,20 @@ pub async fn run_clipboard_watcher(
                 };
                 let Ok(payload) = serde_json::to_vec(&pkt) else { continue };
                 match online_peers(&client).await {
+                    Ok(peers) if peers.is_empty() => {
+                        warn!("clipboard changed locally, but no trusted peers are online — skipped sync");
+                    }
                     Ok(peers) => {
                         for peer in peers {
                             if let Err(err) = client
                                 .send_message(&peer.record.node_id, CHANNEL_CLIP, payload.clone())
                                 .await
                             {
-                                warn!("clip send to {} failed: {err:#}", peer.record.name);
+                                warn!(
+                                    peer = %peer.record.name,
+                                    node_id = %peer.record.node_id,
+                                    "clip send failed: {err:#}"
+                                );
                             }
                         }
                     }
@@ -316,6 +338,10 @@ mod tests {
         let otp = parse_incoming_clip(otp_json).unwrap();
         assert_eq!(otp.clipboard_text(), "654321");
         assert_eq!(otp.detected_otp(), Some("654321"));
+
+        let otp_plain = parse_incoming_clip(b"Kode OTP masuk Anda: 482913").unwrap();
+        assert_eq!(otp_plain.clipboard_text(), "482913");
+        assert_eq!(otp_plain.detected_otp(), Some("482913"));
 
         assert!(parse_incoming_clip(b"").is_none());
         assert!(parse_incoming_clip(&vec![b'a'; MAX_CLIP_BYTES + 1]).is_none());

@@ -145,9 +145,11 @@ pub async fn receive_drop_stream(
         .await
         .with_context(|| format!("failed to finalize drop file {}", dest.display()))?;
     info!(
-        "Koyuki Drop received {} ({total} bytes) from {}",
-        dest.display(),
-        notice.from_name
+        from = %notice.from_name,
+        node_id = %notice.from_node_id,
+        path = %dest.display(),
+        bytes = total,
+        "Koyuki Drop received"
     );
     Ok(dest)
 }

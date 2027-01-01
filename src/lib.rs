@@ -1,0 +1,276 @@
+pub mod clip;
+pub mod fs;
+pub mod ipc;
+pub mod remote;
+
+use anyhow::Result;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use clip::{CHANNEL_CLIP, LoopGuard, apply_incoming_clip, parse_incoming_clip, run_clipboard_watcher};
+use fs::{CHANNEL_FS, default_drop_dir, receive_drop_stream, send_drop_file};
+use ipc::{Backoff, build_ipc_client};
+use koyuki_ipc::{IpcClient, IpcEvent};
+use remote::{CHANNEL_REMOTE, handle_remote_message, request_screenshot};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+use tracing::{error, info, warn};
+
+pub use fs::default_drop_dir as default_bridge_drop_dir;
+pub use ipc::ensure_peer_online;
+
+/// Configuration for running the embedded or standalone `koyukibridge` loop.
+#[derive(Debug, Clone)]
+pub struct BridgeConfig {
+    pub drop_dir: PathBuf,
+    pub enable_clipboard: bool,
+}
+
+impl Default for BridgeConfig {
+    fn default() -> Self {
+        Self {
+            drop_dir: default_drop_dir(),
+            enable_clipboard: true,
+        }
+    }
+}
+
+/// Run the bridge daemon using an existing `IpcClient` (used when embedded inside `koyukid`).
+pub async fn run_bridge_with_client(
+    client: IpcClient,
+    cfg: BridgeConfig,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut backoff = Backoff::default();
+    let guard = Arc::new(Mutex::new(LoopGuard::new()));
+    info!(
+        drop_dir = %cfg.drop_dir.display(),
+        clipboard = cfg.enable_clipboard,
+        "koyukibridge started"
+    );
+
+    loop {
+        if *shutdown.borrow() {
+            info!("koyukibridge shutting down");
+            return Ok(());
+        }
+
+        let self_info = match client.self_info().await {
+            Ok(info) => info,
+            Err(err) => {
+                let wait = backoff.next_delay();
+                warn!("koyukid unavailable: {err:#}; retrying in {wait:?}");
+                if sleep_or_shutdown(wait, &mut shutdown).await {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+
+        backoff.reset();
+        info!(
+            "connected to koyukid as '{}' ({} trusted peers)",
+            self_info.meta.name, self_info.trusted_peers
+        );
+
+        let err = run_session(
+            client.clone(),
+            self_info.meta.name,
+            cfg.drop_dir.clone(),
+            !cfg.enable_clipboard,
+            guard.clone(),
+            shutdown.clone(),
+        )
+        .await;
+
+        if *shutdown.borrow() {
+            info!("koyukibridge shutting down");
+            return Ok(());
+        }
+        let wait = backoff.next_delay();
+        warn!("IPC session ended ({err:?}); reconnecting in {wait:?}");
+        if sleep_or_shutdown(wait, &mut shutdown).await {
+            return Ok(());
+        }
+    }
+}
+
+/// Standalone daemon loop that auto-discovers `koyukid` IPC config on every reconnect attempt.
+pub async fn run_standalone_daemon(drop_dir: PathBuf, no_clip: bool) -> Result<()> {
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let mut backoff = Backoff::default();
+    let guard = Arc::new(Mutex::new(LoopGuard::new()));
+    info!("koyukibridge started (drop_dir={})", drop_dir.display());
+
+    loop {
+        if *shutdown_rx.borrow() {
+            info!("koyukibridge shutting down");
+            return Ok(());
+        }
+
+        let client = match build_ipc_client() {
+            Ok(c) => c,
+            Err(err) => {
+                let wait = backoff.next_delay();
+                warn!("cannot build IPC client: {err:#}; retrying in {wait:?}");
+                if sleep_or_shutdown(wait, &mut shutdown_rx).await {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+
+        let self_info = match client.self_info().await {
+            Ok(info) => info,
+            Err(err) => {
+                let wait = backoff.next_delay();
+                warn!("koyukid unavailable: {err:#}; retrying in {wait:?}");
+                if sleep_or_shutdown(wait, &mut shutdown_rx).await {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+
+        backoff.reset();
+        info!(
+            "connected to koyukid as '{}' ({} trusted peers)",
+            self_info.meta.name, self_info.trusted_peers
+        );
+
+        let err = run_session(
+            client,
+            self_info.meta.name,
+            drop_dir.clone(),
+            no_clip,
+            guard.clone(),
+            shutdown_rx.clone(),
+        )
+        .await;
+
+        if *shutdown_rx.borrow() {
+            info!("koyukibridge shutting down");
+            return Ok(());
+        }
+        let wait = backoff.next_delay();
+        warn!("IPC session ended ({err:?}); reconnecting in {wait:?}");
+        if sleep_or_shutdown(wait, &mut shutdown_rx).await {
+            return Ok(());
+        }
+    }
+}
+
+pub async fn drop_file_checked(client: &IpcClient, peer: &str, file: &Path) -> Result<u64> {
+    let target = ensure_peer_online(client, peer).await?;
+    send_drop_file(client, &target.record.node_id, file).await
+}
+
+pub async fn request_screenshot_checked(client: &IpcClient, peer: &str, out: &Path) -> Result<u64> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_screenshot(client, &target.record.node_id, out).await
+}
+
+async fn sleep_or_shutdown(dur: std::time::Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => false,
+        _ = shutdown.changed() => true,
+    }
+}
+
+async fn run_session(
+    client: IpcClient,
+    self_name: String,
+    drop_dir: PathBuf,
+    no_clip: bool,
+    guard: Arc<Mutex<LoopGuard>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut events = client
+        .subscribe_events(&[CHANNEL_CLIP, CHANNEL_REMOTE])
+        .await?;
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    if !no_clip {
+        let clip_client = client.clone();
+        let clip_guard = guard.clone();
+        let clip_stop = stop_rx.clone();
+        tokio::spawn(async move {
+            run_clipboard_watcher(clip_client, self_name, clip_guard, clip_stop).await;
+        });
+    }
+
+    // Sequential accept loop avoids unregister_stream_channel races in koyukid.
+    let fs_client = client.clone();
+    let mut fs_stop = stop_rx;
+    let fs_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = fs_stop.changed() => break,
+                res = fs_client.accept_stream(CHANNEL_FS) => {
+                    match res {
+                        Ok((notice, ws)) => {
+                            if let Err(err) = receive_drop_stream(notice, ws, &drop_dir).await {
+                                error!("drop receive failed: {err:#}");
+                            }
+                        }
+                        Err(err) => {
+                            warn!("fs accept_stream ended: {err:#}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            ev = events.recv() => {
+                let Some(ev) = ev else { break };
+                if let IpcEvent::Message { from_node_id, from_name, channel, payload_b64, .. } = ev {
+                    let Ok(raw) = STANDARD.decode(&payload_b64) else { continue };
+                    match channel.as_str() {
+                        CHANNEL_CLIP => {
+                            if let Some(pkt) = parse_incoming_clip(&raw) {
+                                let clip_guard = guard.clone();
+                                let src_name = from_name.clone();
+                                let src_id = from_node_id.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    apply_incoming_clip(&pkt, &src_name, &src_id, &clip_guard)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => {
+                                        warn!("failed to apply clip from '{from_name}' ({from_node_id}): {err:#}");
+                                    }
+                                    Err(err) => warn!("clip task panicked: {err}"),
+                                }
+                            }
+                        }
+                        CHANNEL_REMOTE => {
+                            let remote_client = client.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_remote_message(&remote_client, &from_node_id, &from_name, &raw).await {
+                                    warn!("remote request from '{from_name}' ({from_node_id}) failed: {err:#}");
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = stop_tx.send(true);
+    fs_task.abort();
+    Ok(())
+}

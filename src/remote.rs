@@ -7,6 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use koyuki_ipc::IpcClient;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -39,12 +40,19 @@ pub struct ScreenshotMeta {
     pub size: u64,
 }
 
+static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn new_request_id() -> String {
-    let nanos = SystemTime::now()
+    let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
+        .map(|d| d.as_millis())
         .unwrap_or(0);
-    format!("shot-{}-{nanos}", std::process::id())
+    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("shot-{}-{ms}-{seq}", std::process::id())
+}
+
+pub fn reply_channel_for(request_id: &str) -> String {
+    format!("{CHANNEL_REMOTE}.{request_id}")
 }
 
 /// Capture the primary screen as PNG bytes using built-in OS tooling (zero extra native crates).
@@ -101,13 +109,25 @@ pub fn capture_screen_png() -> Result<Vec<u8>> {
 }
 
 /// Handle an incoming `koyuki.remote` control message (serves `screenshot_request`).
-pub async fn handle_remote_message(client: &IpcClient, from_node_id: &str, raw: &[u8]) -> Result<()> {
+pub async fn handle_remote_message(
+    client: &IpcClient,
+    from_node_id: &str,
+    from_name: &str,
+    raw: &[u8],
+) -> Result<()> {
     let cmd: RemoteCommand = serde_json::from_slice(raw)?;
     match cmd {
         RemoteCommand::ScreenshotRequest {
             request_id,
             reply_channel,
         } => {
+            info!(
+                from = %from_name,
+                node_id = %from_node_id,
+                request_id = %request_id,
+                reply_channel = %reply_channel,
+                "capturing remote screenshot"
+            );
             let png = tokio::task::spawn_blocking(capture_screen_png).await??;
             let meta = serde_json::to_vec(&ScreenshotMeta {
                 kind: "screenshot".into(),
@@ -122,23 +142,31 @@ pub async fn handle_remote_message(client: &IpcClient, from_node_id: &str, raw: 
                 ws.send(WsMessage::Binary(chunk.to_vec().into())).await?;
             }
             let _ = ws.close(None).await;
-            info!("sent remote screenshot {request_id} ({} bytes)", png.len());
+            info!(
+                to = %from_name,
+                node_id = %from_node_id,
+                request_id = %request_id,
+                bytes = png.len(),
+                "sent remote screenshot"
+            );
         }
     }
     Ok(())
 }
 
-/// Request a screenshot from `peer` and save the streamed PNG atomically to `out_path`.
+/// Request a screenshot from `peer` on a unique reply channel so concurrent requests never collide.
 pub async fn request_screenshot(client: &IpcClient, peer: &str, out_path: &Path) -> Result<u64> {
     let request_id = new_request_id();
+    let reply_channel = reply_channel_for(&request_id);
     let req_bytes = serde_json::to_vec(&RemoteCommand::ScreenshotRequest {
         request_id: request_id.clone(),
-        reply_channel: CHANNEL_REMOTE.into(),
+        reply_channel: reply_channel.clone(),
     })?;
 
     let accept_client = client.clone();
-    let accept_task = tokio::spawn(async move { accept_client.accept_stream(CHANNEL_REMOTE).await });
-    // Give `accept_stream` a moment to register the channel on `koyukid`.
+    let accept_channel = reply_channel.clone();
+    let accept_task = tokio::spawn(async move { accept_client.accept_stream(&accept_channel).await });
+    // Give `accept_stream` a moment to register the unique channel on `koyukid`.
     tokio::time::sleep(Duration::from_millis(80)).await;
     client
         .send_message(peer, CHANNEL_REMOTE, req_bytes)
@@ -188,6 +216,14 @@ pub async fn request_screenshot(client: &IpcClient, peer: &str, out_path: &Path)
         return Err(err);
     }
     fs::rename(&part, out_path).await?;
+    info!(
+        from = %notice.from_name,
+        node_id = %notice.from_node_id,
+        request_id = %request_id,
+        path = %out_path.display(),
+        bytes = total,
+        "saved remote screenshot"
+    );
     Ok(total)
 }
 
@@ -206,5 +242,14 @@ mod tests {
                 reply_channel: "koyuki.remote".into(),
             }
         );
+    }
+
+    #[test]
+    fn unique_reply_channels_avoid_collision() {
+        let a = new_request_id();
+        let b = new_request_id();
+        assert_ne!(a, b);
+        assert_ne!(reply_channel_for(&a), reply_channel_for(&b));
+        assert!(reply_channel_for(&a).len() <= 128);
     }
 }

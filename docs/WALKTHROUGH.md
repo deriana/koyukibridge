@@ -1,77 +1,57 @@
 # Koyuki Bridge — Code-Level Walkthrough (`d:\coding\koyukibridge`)
 
-Panduan santai buat baca kode `koyukibridge` v0.1 dari ujung ke ujung. Ingat aturan emasnya: **`koyukibridge` nggak bikin jaringan P2P/VPN sendiri** — semuanya numpang `koyukid` lewat `koyuki-ipc` (`IpcClient`).
+Panduan santai buat baca kode `koyukibridge` dari ujung ke ujung. Aturan emasnya: **`koyukibridge` nggak bikin jaringan P2P/VPN sendiri** — semuanya numpang `koyukid` lewat `koyuki-ipc` (`IpcClient`).
 
 ---
 
-## 1. Gambaran Besar (4 Tugas v0.1)
+## 1. Gambaran Besar (Arsitektur 1 Proses)
 
-1. **Nempel ke `koyukid` (`src/ipc.rs` + `src/main.rs`)**: buka koneksi Local IPC (`IpcClient`), subscribe event `WS /v1/events`, dan kalau `koyukid` mati/restart otomatis reconnect pakai exponential backoff (`500ms` → `15s`).
-2. **Universal Clipboard + Auto-OTP (`src/clip.rs`)**: pantau clipboard lokal tiap 500ms, broadcast ke peer online di channel `koyuki.clip`, terima clipboard/OTP dari peer lain, plus **anti-loop** biar nggak saling lempar bolak-balik.
-3. **Koyuki Drop (`src/fs.rs`)**: kirim & terima file lewat `ByteStream` (`koyuki.fs`) dengan sanitasi nama file (anti path-traversal) dan simpan atomik pakai file sementara `.part`.
-4. **Remote Screenshot (`src/remote.rs`)**: terima perintah `screenshot_request` di `koyuki.remote`, jepret layar pakai tool bawaan OS (`grim`/`scrot` di Linux, PowerShell `System.Drawing` di Windows), lalu kirim PNG balik lewat `ByteStream`.
+- Repo `koyukibridge` menyediakan **library crate** (`src/lib.rs`) + **CLI tipis** (`src/main.rs`).
+- Saat `koyukid` di-build dengan `--features bridge`, `koyukid` langsung memanggil `koyukibridge::run_bridge_with_client(...)` sebagai task background — jadi di Windows & Linux cukup **1 proses (`koyukid`)**, **1 auto-start**, dan **1 system tray** (konsisten dengan `koyukimobile` yang 1 APK).
+- CLI `koyukibridge drop` & `koyukibridge shot` tetap ada sebagai perintah satu-shot ringan.
 
 ---
 
 ## 2. Peta Kode Per File
 
-### A. `src/ipc.rs` — Koneksi Lokal & Backoff
-- `build_ipc_client()`: cek env `KOYUKI_IPC_ADDR` + `KOYUKI_IPC_TOKEN` dulu (enak buat testing/custom port); kalau kosong langsung pakai `KoyukiPaths::detect()` + `IpcClient::from_paths()`.
+### A. `src/lib.rs` — Orkestrator Bridge
+- `BridgeConfig`: `drop_dir` (default `~/Downloads/KoyukiDrop`) + `enable_clipboard` (`true`).
+- `run_bridge_with_client(client, cfg, shutdown)`: dipakai saat **embedded di `koyukid`**; tetap punya reconnect loop `Backoff` kalau IPC kedip dan ikut berhenti rapi saat `shutdown` dikirim.
+- `run_standalone_daemon(drop_dir, no_clip)`: mode standalone (`koyukibridge run`).
+- `drop_file_checked()` & `request_screenshot_checked()`: cek `ensure_peer_online()` dulu supaya langsung gagal cepat dengan pesan jelas kalau peer offline / nggak ketemu.
+- `run_session()`: subscribe `WS /v1/events` (`koyuki.clip`, `koyuki.remote`), spawn `run_clipboard_watcher`, dan jalankan `accept_stream("koyuki.fs")` secara sekuensial.
+
+### B. `src/ipc.rs` — Koneksi Lokal, Offline Guard & Backoff
+- `build_ipc_client()`: cek env `KOYUKI_IPC_ADDR` + `KOYUKI_IPC_TOKEN`, fallback `KoyukiPaths::detect()` + `IpcClient::from_paths()`.
 - `online_peers(client)`: panggil `client.peers()` lalu filter `presence.state == "online"`.
-- `Backoff`: delay dobel tiap gagal (`500ms`, `1s`, `2s`, `4s`, ... mentok `15s`), dan di-`reset()` begitu koneksi sukses lagi.
+- `resolve_online_peer(peers, query)` / `ensure_peer_online(client, peer)`: cari peer pakai exact `node_id`, nama (case-insensitive), atau prefix unik `node_id`; kalau **offline** atau **tidak ketemu** langsung return error yang jelas.
+- `Backoff`: delay eksponensial `500ms` → `15s`, reset saat koneksi sukses.
 
-### B. `src/clip.rs` — Clipboard & Auto-OTP (`koyuki.clip`)
-- `ClipPacket`: enum JSON bertag `type`:
-  - `clip`: `{ "type": "clip", "text": "...", "ts_ms": ..., "source": "...", "otp": "..." }`
-  - `otp`: `{ "type": "otp", "otp": "123456", ... }` (langsung taruh angkanya doang di clipboard biar tinggal `Ctrl+V`).
-- `parse_incoming_clip(raw)`: coba parse JSON `ClipPacket`, kalau gagal fallback ke plain UTF-8 text (jadi `koyuki send pc-win koyuki.clip "halo"` dan contoh `curl` di `PROTOCOL.md` tetap jalan!).
-- `extract_otp(text)`: cari keyword Indo/Inggris (`otp`, `kode`, `verifikasi`, `code`, `pin`, `2fa`, dll.), lalu ambil token angka 4–8 digit terdekat sambil skip nomor HP (`+62...`), harga (`Rp25000`, `$1234`), atau tanggal (`2026-01`).
-- `LoopGuard`: simpan hash teks (`DefaultHasher` di atas line-ending yang dinormalisasi `\r\n` → `\n`) plus timestamp TTL 10 detik:
-  - `record_remote()`: dipanggil **sebelum** `clipboard.set_text(...)`, jadi watcher lokal nggak bakal ngira itu kopian baru dari user.
-  - `should_broadcast()`: nolak string kosong, oversized (`> 256 KiB`), duplikat lokal, dan echo dari remote.
-- `run_clipboard_watcher()`: seed hash clipboard awal pas start (biar nggak langsung nyebar clipboard lama), lalu polling `arboard::Clipboard` tiap 500ms di `spawn_blocking`.
+### C. `src/clip.rs` — Clipboard & Auto-OTP (`koyuki.clip`)
+- `ClipPacket`: JSON bertag `type` (`clip` / `otp`) + fallback plain UTF-8 text.
+- **Auto-OTP langsung ke clipboard**: `ClipPacket::clipboard_text()` mengembalikan `otp` saja begitu `extract_otp()` menemukan kode 4–8 digit (bahkan dari plain text seperti `"Kode OTP masuk Anda: 482913"` → clipboard langsung berisi `482913`).
+- `LoopGuard`: hash teks (`DefaultHasher` + normalisasi CRLF→LF), TTL 10 detik, supaya copy dari remote nggak memantul balik.
+- **Logging lengkap**: setiap OTP/clipboard masuk mencatat `from` (nama device), `node_id`, dan `otp`/`bytes`.
+- **Offline warning**: kalau user copy teks lokal tapi tidak ada trusted peer yang online, log 1× warning (`no trusted peers are online — skipped sync`) tanpa spam setiap 500ms.
 
-### C. `src/fs.rs` — Koyuki Drop (`koyuki.fs`)
-- `default_drop_dir()`: baca `KOYUKIBRIDGE_DROP_DIR`, default ke `~/Downloads/KoyukiDrop`.
-- `sanitize_filename(raw)`: ubah `\` jadi `/`, ambil nama file paling ujung saja, buang karakter kontrol/ilegal Windows, dan tolak `.`/`..` (fallback `"drop.bin"`).
-- `unique_dest_path(dir, name)`: kalau file sudah ada, otomatis jadi `note (1).txt`, `note (2).txt`, dst.
-- `receive_drop_stream(notice, ws, drop_dir)`: decode `meta_b64` → tulis chunk binary ke `*.part` → `flush()` → `fs::rename` ke nama final (kalau putus di tengah, file `.part` langsung dihapus biar nggak ninggalin sampah rusak).
-- `send_drop_file(client, peer, path)`: buka `client.open_stream(peer, "koyuki.fs", meta)` lalu kirim file per chunk 64 KiB.
+### D. `src/fs.rs` — Koyuki Drop (`koyuki.fs`)
+- `sanitize_filename()` (anti path-traversal), `unique_dest_path()` (`file (1).ext`), simpan atomik lewat `.part` → `rename`.
+- Log penerimaan menyertakan `from`, `node_id`, `path`, dan `bytes`.
 
-### D. `src/remote.rs` — Remote Screenshot (`koyuki.remote`)
-- `RemoteCommand::ScreenshotRequest { request_id, reply_channel }`: perintah JSON kecil yang dikirim via `koyuki.remote`.
-- `capture_screen_png()`:
-  - **Linux:** coba `grim -` (native Wayland/Hyprland), fallback `scrot -` (X11).
-  - **Windows:** panggil PowerShell `System.Windows.Forms` + `System.Drawing` simpan ke temp PNG lalu baca byte-nya & hapus temp.
-- `handle_remote_message()`: tangkap layar di `spawn_blocking`, lalu buka `ByteStream` balik ke `from_node_id` sambil bawa `ScreenshotMeta { type: "screenshot", request_id, format: "png", size }`.
-- `request_screenshot()`: pasang `accept_stream("koyuki.remote")` duluan → kasih jeda 80ms supaya channel sempat terdaftar di `koyukid` → kirim `screenshot_request` → tunggu stream balik (timeout 15s) → cek `request_id` → simpan atomik ke `out_path`.
+### E. `src/remote.rs` — Remote Screenshot (`koyuki.remote`)
+- **Aman untuk request bersamaan**: `request_screenshot()` bikin `request_id` unik (`shot-<pid>-<unix_ms>-<seq>`) dan reply channel unik `koyuki.remote.<request_id>`, jadi 2+ device yang minta screenshot di detik yang sama **tidak pernah tabrakan** di `unregister_stream_channel`.
+- Capture OS native: `grim -` (Wayland/Hyprland) / fallback `scrot -` (X11) di Linux, PowerShell `System.Drawing` di Windows.
+- Log lengkap menyertakan `from`/`to`, `node_id`, `request_id`, `reply_channel`, dan `bytes`.
 
-### E. `src/main.rs` — CLI & Loop Daemon
-- Subcommand:
-  - `koyukibridge` / `koyukibridge run [--drop-dir ...] [--no-clip]`
-  - `koyukibridge drop <peer> <file>`
-  - `koyukibridge shot <peer> [-o koyuki-shot.png]`
-- `run_daemon()`: outer loop `Backoff` + `Ctrl+C` (`watch::channel`).
-- `run_session()`:
-  - subscribe `WS /v1/events` untuk `koyuki.clip` dan `koyuki.remote`.
-  - spawn `run_clipboard_watcher`.
-  - spawn `fs_task` yang manggil `accept_stream("koyuki.fs")` **secara sekuensial** (sengaja nggak paralel karena di `koyukid`, `unregister_stream_channel` dipanggil saat stream selesai — kalau tumpang tindih bisa hapus handler stream baru).
-  - dispatch `IpcEvent::Message` ke `apply_incoming_clip` atau `handle_remote_message`.
+### F. `src/main.rs` — CLI Tipis
+- Cuma parsing argumen (`run`, `drop`, `shot`) lalu memanggil helper dari `koyukibridge` lib.
 
 ---
 
-## 3. Trace Cepat 3 Alur Utama
-
-1. **Copy teks / OTP di PC → muncul di Laptop:**
-   `run_clipboard_watcher` → `LoopGuard::should_broadcast` → `client.send_message(peer, "koyuki.clip", json)` → (lewat `koyukid`) → `WS /v1/events` di Laptop → `parse_incoming_clip` → `apply_incoming_clip` (`LoopGuard::record_remote` + `set_text`).
-2. **Kirim file (`koyukibridge drop laptop notes.pdf`):**
-   `send_drop_file` → `open_stream("koyuki.fs", meta)` → chunk 64 KiB → `fs_task` di Laptop (`accept_stream`) → `receive_drop_stream` → `.part` → `rename` ke `~/Downloads/KoyukiDrop/notes.pdf`.
-3. **Ambil screenshot (`koyukibridge shot pc-win -o screen.png`):**
-   `request_screenshot` (pasang `accept_stream` duluan) → `send_message("koyuki.remote", screenshot_request)` → `handle_remote_message` di PC → `capture_screen_png` → `open_stream` balik → simpan atomik ke `screen.png`.
-
----
-
-## 4. Batasan v0.1 (Sengaja Sederhana)
-- Clipboard watcher masih polling 500ms (teks saja, belum gambar).
-- `accept_stream("koyuki.fs")` jalan satu-satu (aman dari race `unregister_stream_channel` di `koyukid`).
-- Belum ada Web UI / live screen peek / notif mirror (masuk target v0.2).
+## 3. Build `koyukid` dengan Bridge Tertanam
+Di folder `koyuki`:
+```bash
+# Pastikan folder koyukibridge sejajar (sibling) dengan folder koyuki
+cargo build --release -p koyukid --features bridge
+```
+*(Di `koyukid/Cargo.toml`, feature `bridge` diset `default = []` supaya CI standalone repo `koyuki` tetap hijau walau `koyukibridge` tidak di-clone.)*
