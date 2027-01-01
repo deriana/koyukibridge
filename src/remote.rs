@@ -40,9 +40,25 @@ pub enum RemoteCommand {
         #[serde(default = "default_remote_channel")]
         reply_channel: String,
     },
+    PeekRequest {
+        request_id: String,
+        reply_channel: String,
+        #[serde(default = "default_peek_frames")]
+        frames: u32,
+        #[serde(default = "default_peek_interval_ms")]
+        interval_ms: u64,
+    },
     Media {
         action: MediaAction,
     },
+}
+
+fn default_peek_frames() -> u32 {
+    5
+}
+
+fn default_peek_interval_ms() -> u64 {
+    1000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -219,8 +235,92 @@ pub async fn handle_remote_message(
             );
             tokio::task::spawn_blocking(move || execute_media_action(action)).await??;
         }
+        RemoteCommand::PeekRequest {
+            request_id,
+            reply_channel,
+            frames,
+            interval_ms,
+        } => {
+            let count = frames.clamp(1, 30);
+            let wait = Duration::from_millis(interval_ms.clamp(250, 5000));
+            info!(
+                from = %from_name,
+                node_id = %from_node_id,
+                request_id = %request_id,
+                frames = count,
+                interval_ms = wait.as_millis() as u64,
+                "starting live screen peek"
+            );
+            let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
+            for _ in 0..count {
+                let png = tokio::task::spawn_blocking(capture_screen_png).await??;
+                let len = (png.len() as u32).to_be_bytes();
+                let mut frame = Vec::with_capacity(4 + png.len());
+                frame.extend_from_slice(&len);
+                frame.extend_from_slice(&png);
+                if ws.send(WsMessage::Binary(frame.into())).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(wait).await;
+            }
+            let _ = ws.close(None).await;
+        }
     }
     Ok(())
+}
+
+/// Request a bounded live screen peek stream and keep writing the latest frame to `out_dir/peek-latest.png`.
+pub async fn request_screen_peek(
+    client: &IpcClient,
+    peer: &str,
+    frames: u32,
+    interval_ms: u64,
+    out_dir: &Path,
+) -> Result<u32> {
+    let request_id = new_request_id();
+    let reply_channel = reply_channel_for(&request_id);
+    let req_bytes = serde_json::to_vec(&RemoteCommand::PeekRequest {
+        request_id: request_id.clone(),
+        reply_channel: reply_channel.clone(),
+        frames,
+        interval_ms,
+    })?;
+    let ac = client.clone();
+    let ch = reply_channel.clone();
+    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.send_message(peer, CHANNEL_REMOTE, req_bytes).await?;
+
+    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(15), accept_task)
+        .await
+        .context("timed out waiting for screen peek stream")???;
+    fs::create_dir_all(out_dir).await?;
+    let target = out_dir.join("peek-latest.png");
+    let part = out_dir.join("peek-latest.png.part");
+
+    let mut pending = Vec::<u8>::new();
+    let mut received = 0u32;
+    while let Some(frame) = ws.next().await {
+        match frame? {
+            WsMessage::Binary(b) => {
+                pending.extend_from_slice(&b);
+                while pending.len() >= 4 {
+                    let len = u32::from_be_bytes([pending[0], pending[1], pending[2], pending[3]]) as usize;
+                    if pending.len() < 4 + len {
+                        break;
+                    }
+                    let png = pending.drain(..4 + len).skip(4).collect::<Vec<u8>>();
+                    fs::write(&part, &png).await?;
+                    fs::rename(&part, &target).await?;
+                    received += 1;
+                    info!(request_id = %request_id, frame = received, bytes = png.len(), "saved peek frame");
+                }
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    Ok(received)
 }
 
 /// Request a screenshot from `peer` on a unique reply channel so concurrent requests never collide.
