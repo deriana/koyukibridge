@@ -21,6 +21,17 @@ fn default_remote_channel() -> String {
     CHANNEL_REMOTE.to_string()
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaAction {
+    PlayPause,
+    Next,
+    Prev,
+    VolUp,
+    VolDown,
+    Mute,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RemoteCommand {
@@ -28,6 +39,9 @@ pub enum RemoteCommand {
         request_id: String,
         #[serde(default = "default_remote_channel")]
         reply_channel: String,
+    },
+    Media {
+        action: MediaAction,
     },
 }
 
@@ -108,7 +122,53 @@ pub fn capture_screen_png() -> Result<Vec<u8>> {
     }
 }
 
-/// Handle an incoming `koyuki.remote` control message (serves `screenshot_request`).
+/// Execute an allowlisted local media key command via OS built-ins.
+pub fn execute_media_action(action: MediaAction) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let key_code: u8 = match action {
+            MediaAction::PlayPause => 179,
+            MediaAction::Next => 176,
+            MediaAction::Prev => 177,
+            MediaAction::VolUp => 175,
+            MediaAction::VolDown => 174,
+            MediaAction::Mute => 173,
+        };
+        let script = format!("(New-Object -ComObject WScript.Shell).SendKeys([char]{key_code})");
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+            .status()?;
+        if !status.success() {
+            return Err(anyhow!("media key command exited with {status}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let (cmd, args): (&str, &[&str]) = match action {
+            MediaAction::PlayPause => ("playerctl", &["play-pause"]),
+            MediaAction::Next => ("playerctl", &["next"]),
+            MediaAction::Prev => ("playerctl", &["previous"]),
+            MediaAction::VolUp => ("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"]),
+            MediaAction::VolDown => ("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"]),
+            MediaAction::Mute => ("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]),
+        };
+        let status = std::process::Command::new(cmd)
+            .args(args)
+            .status()
+            .with_context(|| format!("failed to run `{cmd}` for media action {action:?}"))?;
+        if !status.success() {
+            return Err(anyhow!("`{cmd}` exited with {status}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    Err(anyhow!("media action {action:?} unsupported on this OS"))
+}
+
+/// Handle an incoming `koyuki.remote` control message (serves `screenshot_request` and `media`).
 pub async fn handle_remote_message(
     client: &IpcClient,
     from_node_id: &str,
@@ -149,6 +209,15 @@ pub async fn handle_remote_message(
                 bytes = png.len(),
                 "sent remote screenshot"
             );
+        }
+        RemoteCommand::Media { action } => {
+            info!(
+                from = %from_name,
+                node_id = %from_node_id,
+                action = ?action,
+                "executing remote media action"
+            );
+            tokio::task::spawn_blocking(move || execute_media_action(action)).await??;
         }
     }
     Ok(())
@@ -251,5 +320,17 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(reply_channel_for(&a), reply_channel_for(&b));
         assert!(reply_channel_for(&a).len() <= 128);
+    }
+
+    #[test]
+    fn media_command_roundtrip() {
+        let raw = br#"{"type":"media","action":"play_pause"}"#;
+        let parsed: RemoteCommand = serde_json::from_slice(raw).unwrap();
+        assert_eq!(
+            parsed,
+            RemoteCommand::Media {
+                action: MediaAction::PlayPause
+            }
+        );
     }
 }
