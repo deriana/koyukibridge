@@ -1,0 +1,210 @@
+//! Remote Screenshot (`koyuki.remote`) using platform-native capture and `ByteStream`.
+
+use anyhow::{Context, Result, anyhow};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use futures_util::{SinkExt, StreamExt};
+use koyuki_ipc::IpcClient;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::fs;
+use tokio::io::AsyncWriteExt;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tracing::info;
+
+pub const CHANNEL_REMOTE: &str = "koyuki.remote";
+const CHUNK_SIZE: usize = 64 * 1024;
+
+fn default_remote_channel() -> String {
+    CHANNEL_REMOTE.to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RemoteCommand {
+    ScreenshotRequest {
+        request_id: String,
+        #[serde(default = "default_remote_channel")]
+        reply_channel: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScreenshotMeta {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub request_id: String,
+    pub format: String,
+    pub size: u64,
+}
+
+fn new_request_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("shot-{}-{nanos}", std::process::id())
+}
+
+/// Capture the primary screen as PNG bytes using built-in OS tooling (zero extra native crates).
+pub fn capture_screen_png() -> Result<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("grim").arg("-").output()
+            && out.status.success()
+            && !out.stdout.is_empty()
+        {
+            return Ok(out.stdout);
+        }
+        // X11 fallback when not running under Wayland/Hyprland.
+        let out = std::process::Command::new("scrot")
+            .arg("-")
+            .output()
+            .context("neither `grim` (Wayland) nor `scrot` (X11) is available")?;
+        if out.status.success() && !out.stdout.is_empty() {
+            return Ok(out.stdout);
+        }
+        Err(anyhow!("screenshot command failed: {}", String::from_utf8_lossy(&out.stderr)))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let tmp = std::env::temp_dir().join(format!("{}.png", new_request_id()));
+        let escaped = tmp.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+             $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; \
+             $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); \
+             $g=[System.Drawing.Graphics]::FromImage($bmp); \
+             $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); \
+             $bmp.Save('{escaped}',[System.Drawing.Imaging.ImageFormat]::Png); \
+             $g.Dispose(); $bmp.Dispose()"
+        );
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .status()
+            .context("failed to run PowerShell screenshot capture")?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow!("PowerShell screenshot capture exited with {status}"));
+        }
+        let bytes = std::fs::read(&tmp).context("failed to read captured screenshot PNG")?;
+        let _ = std::fs::remove_file(&tmp);
+        Ok(bytes)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Err(anyhow!("remote screenshot not implemented on this OS"))
+    }
+}
+
+/// Handle an incoming `koyuki.remote` control message (serves `screenshot_request`).
+pub async fn handle_remote_message(client: &IpcClient, from_node_id: &str, raw: &[u8]) -> Result<()> {
+    let cmd: RemoteCommand = serde_json::from_slice(raw)?;
+    match cmd {
+        RemoteCommand::ScreenshotRequest {
+            request_id,
+            reply_channel,
+        } => {
+            let png = tokio::task::spawn_blocking(capture_screen_png).await??;
+            let meta = serde_json::to_vec(&ScreenshotMeta {
+                kind: "screenshot".into(),
+                request_id: request_id.clone(),
+                format: "png".into(),
+                size: png.len() as u64,
+            })?;
+            let mut ws = client
+                .open_stream(from_node_id, &reply_channel, &meta)
+                .await?;
+            for chunk in png.chunks(CHUNK_SIZE) {
+                ws.send(WsMessage::Binary(chunk.to_vec().into())).await?;
+            }
+            let _ = ws.close(None).await;
+            info!("sent remote screenshot {request_id} ({} bytes)", png.len());
+        }
+    }
+    Ok(())
+}
+
+/// Request a screenshot from `peer` and save the streamed PNG atomically to `out_path`.
+pub async fn request_screenshot(client: &IpcClient, peer: &str, out_path: &Path) -> Result<u64> {
+    let request_id = new_request_id();
+    let req_bytes = serde_json::to_vec(&RemoteCommand::ScreenshotRequest {
+        request_id: request_id.clone(),
+        reply_channel: CHANNEL_REMOTE.into(),
+    })?;
+
+    let accept_client = client.clone();
+    let accept_task = tokio::spawn(async move { accept_client.accept_stream(CHANNEL_REMOTE).await });
+    // Give `accept_stream` a moment to register the channel on `koyukid`.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client
+        .send_message(peer, CHANNEL_REMOTE, req_bytes)
+        .await
+        .context("failed to send screenshot_request")?;
+
+    let (notice, mut ws) = tokio::time::timeout(Duration::from_secs(15), accept_task)
+        .await
+        .context("timed out waiting for screenshot stream")???;
+
+    if let Ok(meta_bytes) = STANDARD.decode(&notice.meta_b64)
+        && let Ok(meta) = serde_json::from_slice::<ScreenshotMeta>(&meta_bytes)
+        && meta.request_id != request_id
+    {
+        return Err(anyhow!(
+            "unexpected screenshot request_id: got {}, expected {request_id}",
+            meta.request_id
+        ));
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).await?;
+    }
+    let part = out_path.with_extension("png.part");
+    let mut file = fs::File::create(&part).await?;
+    let mut total = 0u64;
+    let res: Result<()> = async {
+        while let Some(frame) = ws.next().await {
+            match frame? {
+                WsMessage::Binary(bytes) => {
+                    file.write_all(&bytes).await?;
+                    total += bytes.len() as u64;
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+        file.flush().await?;
+        drop(file);
+        Ok(())
+    }
+    .await;
+    if let Err(err) = res {
+        let _ = fs::remove_file(&part).await;
+        return Err(err);
+    }
+    fs::rename(&part, out_path).await?;
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_command_roundtrip_defaults_reply_channel() {
+        let raw = br#"{"type":"screenshot_request","request_id":"shot-1"}"#;
+        let parsed: RemoteCommand = serde_json::from_slice(raw).unwrap();
+        assert_eq!(
+            parsed,
+            RemoteCommand::ScreenshotRequest {
+                request_id: "shot-1".into(),
+                reply_channel: "koyuki.remote".into(),
+            }
+        );
+    }
+}
