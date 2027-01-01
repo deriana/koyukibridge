@@ -194,7 +194,11 @@ pub async fn drop_file_checked(client: &IpcClient, peer: &str, path: &Path) -> R
     let target = ensure_peer_online(client, peer).await?;
     let files = collect_drop_files(path)?;
     let mut total = 0u64;
-    for f in &files {
+    for (i, f) in files.iter().enumerate() {
+        if i > 0 {
+            // Give the peer's sequential accept_stream(koyuki.fs) loop a moment to re-register.
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
         total += send_drop_file(client, &target.record.node_id, f).await?;
     }
     Ok((files.len(), total))
