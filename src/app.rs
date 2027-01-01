@@ -2,6 +2,8 @@
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use tracing::{info, warn};
 
 pub const CHANNEL_APP: &str = "koyuki.app";
@@ -11,6 +13,60 @@ pub const CHANNEL_APP: &str = "koyuki.app";
 pub enum AppCommand {
     OpenUrl { url: String },
     Notify { title: String, body: String },
+    Launch { alias: String },
+}
+
+fn app_allowlist_path() -> PathBuf {
+    koyuki_core::KoyukiPaths::detect()
+        .map(|p| p.root.join("bridge-apps.json"))
+        .unwrap_or_else(|_| PathBuf::from("bridge-apps.json"))
+}
+
+pub fn load_app_allowlist() -> HashMap<String, Vec<String>> {
+    if let Ok(bytes) = std::fs::read(app_allowlist_path())
+        && let Ok(map) = serde_json::from_slice::<HashMap<String, Vec<String>>>(&bytes)
+    {
+        return map;
+    }
+    let mut defaults = HashMap::new();
+    #[cfg(target_os = "windows")]
+    {
+        defaults.insert("notepad".into(), vec!["notepad.exe".into()]);
+        defaults.insert("explorer".into(), vec!["explorer.exe".into()]);
+        defaults.insert("terminal".into(), vec!["wt.exe".into()]);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        defaults.insert("terminal".into(), vec!["kitty".into()]);
+        defaults.insert("files".into(), vec!["thunar".into()]);
+        defaults.insert("browser".into(), vec!["xdg-open".into(), "https://github.com".into()]);
+    }
+    defaults
+}
+
+pub fn resolve_launch_cmd<'a>(
+    allowlist: &'a HashMap<String, Vec<String>>,
+    alias: &str,
+) -> Result<&'a [String]> {
+    let key = alias.trim().to_ascii_lowercase();
+    let entry = allowlist
+        .get(&key)
+        .or_else(|| allowlist.get(alias.trim()))
+        .ok_or_else(|| anyhow!("app alias '{alias}' is not in bridge-apps.json allowlist"))?;
+    if entry.is_empty() || entry[0].trim().is_empty() {
+        return Err(anyhow!("allowlist entry for '{alias}' is empty"));
+    }
+    Ok(entry.as_slice())
+}
+
+pub fn launch_app_local(alias: &str) -> Result<()> {
+    let allowlist = load_app_allowlist();
+    let cmd = resolve_launch_cmd(&allowlist, alias)?;
+    std::process::Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .spawn()
+        .map_err(|err| anyhow!("failed to launch '{}': {err}", cmd[0]))?;
+    Ok(())
 }
 
 /// Allow only `http://` and `https://` URLs with no whitespace or control characters.
@@ -108,6 +164,15 @@ pub fn handle_app_message(from_node_id: &str, from_name: &str, raw: &[u8]) -> Re
             );
             notify_local(&title, &body);
         }
+        AppCommand::Launch { alias } => {
+            info!(
+                from = %from_name,
+                node_id = %from_node_id,
+                alias = %alias,
+                "launching allowlisted app"
+            );
+            launch_app_local(&alias)?;
+        }
     }
     Ok(())
 }
@@ -126,5 +191,13 @@ mod tests {
         assert!(validate_http_url("file:///etc/passwd").is_err());
         assert!(validate_http_url("javascript:alert(1)").is_err());
         assert!(validate_http_url("https://evil.com && calc").is_err());
+    }
+
+    #[test]
+    fn resolve_launch_cmd_only_allows_listed_aliases() {
+        let mut map = HashMap::new();
+        map.insert("terminal".into(), vec!["kitty".into()]);
+        assert_eq!(resolve_launch_cmd(&map, "Terminal").unwrap(), &["kitty"]);
+        assert!(resolve_launch_cmd(&map, "rm").is_err());
     }
 }
