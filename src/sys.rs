@@ -148,12 +148,27 @@ fn query_nvidia_gpu() -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+fn resolve_hostname(env_computername: Option<&str>, env_hostname: Option<&str>, etc_hostname: Option<&str>) -> String {
+    env_computername
+        .or(env_hostname)
+        .or(etc_hostname)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
 /// Collect a lightweight local system stats snapshot using built-in OS tools.
 pub fn collect_stats() -> Result<SysStats> {
     let gpu = query_nvidia_gpu();
-    let hostname = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "unknown".into());
+    let computername = std::env::var("COMPUTERNAME").ok();
+    let env_host = std::env::var("HOSTNAME").ok();
+    let etc_host = std::fs::read_to_string("/etc/hostname").ok();
+    let hostname = resolve_hostname(
+        computername.as_deref(),
+        env_host.as_deref(),
+        etc_host.as_deref(),
+    );
 
     #[cfg(target_os = "linux")]
     {
@@ -369,5 +384,23 @@ mod tests {
         let b = new_request_id();
         assert_ne!(a, b);
         assert!(reply_channel_for(&a).len() <= 128);
+    }
+
+    #[test]
+    fn resolve_hostname_falls_back_to_etc_hostname() {
+        assert_eq!(
+            resolve_hostname(None, None, Some("cachyos-x8664\n")),
+            "cachyos-x8664"
+        );
+        assert_eq!(
+            resolve_hostname(None, Some("my-host"), Some("other\n")),
+            "my-host"
+        );
+        assert_eq!(
+            resolve_hostname(Some("WIN-PC"), Some("linux"), Some("etc\n")),
+            "WIN-PC"
+        );
+        assert_eq!(resolve_hostname(None, None, Some("   \n")), "unknown");
+        assert_eq!(resolve_hostname(None, None, None), "unknown");
     }
 }
