@@ -343,7 +343,7 @@ mod win_input {
     use super::{KeyCode, MediaAction, Modifier, ParsedCombo};
     use anyhow::{Result, anyhow};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
         KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
         MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
         MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
@@ -393,13 +393,21 @@ mod win_input {
     }
 
     fn vk_event(vk: u16, up: bool) -> INPUT {
+        // These share their codes with the numeric keypad. Without the flag Windows takes them for
+        // keypad keys and, with Num Lock on, drops Shift (so Shift+Left would not select).
+        let extended = matches!(
+            vk,
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT
+                | VK_INSERT | VK_DELETE
+        );
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
                     wScan: 0,
-                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }
+                        | if extended { KEYEVENTF_EXTENDEDKEY } else { 0 },
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -795,7 +803,8 @@ impl InputStreamSession {
 }
 
 /// Serve a persistent `koyuki.remote.input` touchpad/keyboard ByteStream, always releasing held
-/// mouse buttons when the stream ends or fails.
+/// mouse buttons when the stream ends or fails. Answers `ok` once it listens, and `error: <why>`
+/// before it gives up, so that the phone can tell its user.
 pub async fn receive_remote_input_stream<S>(notice: StreamOpenNotice, mut ws: S) -> Result<()>
 where
     S: futures_util::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
@@ -803,9 +812,11 @@ where
         + Unpin,
 {
     if !crate::config::load_settings().enable_remote_input {
-        let _ = ws.close().await;
-        return Err(anyhow!("remote input is disabled in bridge.toml"));
+        let err = anyhow!("remote input is disabled on this device");
+        refuse_input_stream(&mut ws, &err).await;
+        return Err(err);
     }
+    ws.send(WsMessage::Binary("ok\n".into())).await?;
     info!(
         from = %notice.from_name,
         node_id = %notice.from_node_id,
@@ -817,7 +828,7 @@ where
             match frame? {
                 WsMessage::Binary(bytes) => {
                     if !crate::config::load_settings().enable_remote_input {
-                        return Err(anyhow!("remote input was disabled"));
+                        return Err(anyhow!("remote input is disabled on this device"));
                     }
                     let actions = session.feed(&bytes)?;
                     if !actions.is_empty() {
@@ -849,8 +860,23 @@ where
         })
         .await;
     }
-    let _ = ws.close().await;
+    match &res {
+        Ok(()) => {
+            let _ = ws.close().await;
+        }
+        Err(err) => refuse_input_stream(&mut ws, err).await,
+    }
     res
+}
+
+/// Tell the phone why its input stream ends, then end it.
+async fn refuse_input_stream<S>(ws: &mut S, err: &anyhow::Error)
+where
+    S: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let reason = format!("error: {err:#}").replace('\n', " ");
+    let _ = ws.send(WsMessage::Binary(format!("{reason}\n").into())).await;
+    let _ = ws.close().await;
 }
 
 /// Handle an incoming `koyuki.remote` control message.

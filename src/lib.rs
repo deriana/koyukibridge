@@ -1060,15 +1060,20 @@ mod tests {
             .open_byte_stream("deck-receiver", CHANNEL_REMOTE_INPUT, Vec::new())
             .await
             .unwrap();
-        // Send split chunks: move, unicode text, drag start, then close stream.
+        let mut buf = [0u8; 256];
+        let n = stream.recv.read(&mut buf).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"ok\n");
+        // Send split chunks: move, unicode text, drag start, then a line that is no action.
         stream
             .send
             .write_all(b"{\"kind\":\"mouse_move\",\"dx\":10,\"dy\":-5}\n{\"kind\":\"key_type\",\"text\":\"a+b (50%)\"}\n{\"kind\":\"mouse_button\",\"button\":\"left\",\"down\":true}\n")
             .await
             .unwrap();
-        stream.send.finish().unwrap();
-        let mut buf = [0u8; 32];
-        let _ = tokio::time::timeout(Duration::from_secs(2), stream.recv.read(&mut buf)).await;
+        stream.send.write_all(b"not-json\n").await.unwrap();
+        let reason = tokio::time::timeout(Duration::from_secs(5), stream.recv.read(&mut buf)).await;
+        let n = reason.unwrap().unwrap().unwrap();
+        let reason = String::from_utf8_lossy(&buf[..n]);
+        assert!(reason.starts_with("error: malformed InputAction"), "{reason}");
 
         let _ = stop.send(true);
         phone.stop().await;
