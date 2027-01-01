@@ -82,7 +82,7 @@ export function Control({ ctx }: { ctx: Ctx }) {
 
   const openUrl = async (e: FormEvent) => {
     e.preventDefault();
-    if (url.trim() && (await run("open_url", { peer, url: url.trim() }, `Opened link on ${peer}`))) setUrl("");
+    if (url.trim() && (await run("open_url", { peer, url: url.trim() }, `Sent link to ${peer}`))) setUrl("");
   };
   const sendNotification = async (e: FormEvent) => {
     e.preventDefault();

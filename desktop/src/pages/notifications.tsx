@@ -141,7 +141,8 @@ export function Notifications({ ctx }: { ctx: Ctx }) {
 
       {list.data?.map((item) => (
         <NotifCard
-          key={`${item.from_node_id}:${item.key}:${item.ts_ms}`}
+          // Without the time: a newer message in the same chat must keep the reply being typed.
+          key={`${item.from_node_id}:${item.key}`}
           ctx={ctx}
           item={item}
           peerOnline={onlineIds.has(item.from_node_id)}
