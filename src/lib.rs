@@ -331,6 +331,24 @@ pub async fn send_notif_dismiss_checked(client: &IpcClient, peer: &str, key: &st
     Ok(())
 }
 
+pub async fn send_call_action_checked(
+    client: &IpcClient,
+    peer: &str,
+    key: &str,
+    action: &str,
+) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let command = AppCommand::CallAction {
+        key: key.to_string(),
+        action: action.to_string(),
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await?;
+    if action.eq_ignore_ascii_case("decline") {
+        notif::remove_call(&target.record.node_id, key);
+    }
+    Ok(())
+}
+
 pub async fn list_remote_apps_checked(client: &IpcClient, peer: &str) -> Result<Vec<String>> {
     let target = ensure_peer_online(client, peer).await?;
     request_app_list(client, &target.record.node_id).await
@@ -569,8 +587,12 @@ async fn run_session(
             ev = events.recv() => {
                 let Some(ev) = ev else { break };
                 match ev {
-                    IpcEvent::Presence(p) if p.state == "online" && p.path == "lan" => {
-                        rules::fire_rules(rules::RuleTrigger::LanConnected);
+                    IpcEvent::Presence(p) => {
+                        if p.state == "online" && p.path == "lan" {
+                            rules::fire_rules(rules::RuleTrigger::LanConnected);
+                        } else if p.state != "online" {
+                            notif::clear_calls_for_peer(&p.node_id);
+                        }
                     }
                     IpcEvent::Message { from_node_id, from_name, channel, payload_b64, .. } => {
                         let Ok(raw) = STANDARD.decode(&payload_b64) else { continue };
@@ -657,7 +679,6 @@ async fn run_session(
                             _ => {}
                         }
                     }
-                    _ => {}
                 }
             }
         }
@@ -1050,6 +1071,46 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), stream.recv.read(&mut buf)).await;
 
         let _ = stop.send(true);
+        phone.stop().await;
+        pc.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phone_call_action_e2e() {
+        let (root, pc, phone) = pair("phone-call").await;
+        let mut messages = phone.node.subscribe_messages();
+        let node = phone.node.clone();
+        let actions = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let actions_clone = actions.clone();
+        let serving = tokio::spawn(async move {
+            while let Ok(msg) = messages.recv().await {
+                let req: serde_json::Value = serde_json::from_slice(&msg.payload).unwrap();
+                assert_eq!(req["type"].as_str().unwrap(), "call_action");
+                actions_clone.lock().unwrap().push((
+                    req["key"].as_str().unwrap().into(),
+                    req["action"].as_str().unwrap().into(),
+                ));
+                let ack = req["ack_channel"].as_str().unwrap();
+                let mut stream = node.open_byte_stream(&msg.from_node_id, ack, Vec::new()).await.unwrap();
+                stream.send.write_all(br#"{"error":null}"#).await.unwrap();
+                stream.send.finish().unwrap();
+                while let Ok(Some(_)) = stream.recv.read(&mut [0; 64]).await {}
+            }
+        });
+
+        let peer = "phone-call-sender";
+        send_call_action_checked(&pc.client, peer, "call-1", "silence").await.unwrap();
+        send_call_action_checked(&pc.client, peer, "call-1", "decline").await.unwrap();
+        assert_eq!(
+            *actions.lock().unwrap(),
+            vec![
+                ("call-1".into(), "silence".into()),
+                ("call-1".into(), "decline".into()),
+            ]
+        );
+
+        serving.abort();
         phone.stop().await;
         pc.stop().await;
         let _ = std::fs::remove_dir_all(&root);

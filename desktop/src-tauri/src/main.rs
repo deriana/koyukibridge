@@ -13,7 +13,8 @@ use koyukibridge::config::{
 use koyukibridge::fs::FsEntry;
 use koyukibridge::ipc::build_ipc_client;
 use koyukibridge::notif::{
-    MirroredNotif, clear_notifs_at, default_notifs_path, load_notifs, remove_notif_at,
+    ActiveCall, MirroredNotif, clear_notifs_at, default_notifs_path, load_active_calls,
+    load_notifs, remove_notif_at,
 };
 use koyukibridge::photo::PhotoEntry;
 use koyukibridge::remote::MediaAction;
@@ -226,6 +227,19 @@ fn clear_notifs() -> Result<usize, String> {
 }
 
 #[tauri::command]
+fn list_active_calls() -> Vec<ActiveCall> {
+    load_active_calls()
+}
+
+#[tauri::command]
+async fn send_call_action(peer: String, key: String, action: String) -> Result<(), String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::send_call_action_checked(&client, &peer, &key, &action)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 async fn list_photos(peer: String, limit: usize, offset: usize) -> Result<Vec<PhotoEntry>, String> {
     let client = build_ipc_client().map_err(err_str)?;
     koyukibridge::list_remote_photos_checked(&client, &peer, limit, offset)
@@ -384,6 +398,8 @@ fn main() {
             dismiss_notif,
             remove_local_notif,
             clear_notifs,
+            list_active_calls,
+            send_call_action,
             list_photos,
             pull_photo,
             photo_thumb,

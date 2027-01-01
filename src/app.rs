@@ -57,6 +57,20 @@ pub enum AppCommand {
     NotifDismiss {
         key: String,
     },
+    CallState {
+        state: String,
+        key: String,
+        #[serde(default)]
+        app: Option<String>,
+        #[serde(default)]
+        caller: Option<String>,
+        #[serde(default)]
+        can_decline: bool,
+    },
+    CallAction {
+        key: String,
+        action: String,
+    },
     Launch { alias: String },
     ListApps { request_id: String, reply_channel: String },
     Ring { #[serde(default = "default_ring_secs")] seconds: u32 },
@@ -386,6 +400,46 @@ pub async fn handle_app_message(
             return Err(anyhow!(
                 "notification reply/dismiss is only handled on phone peers"
             ));
+        }
+        AppCommand::CallState {
+            state,
+            key,
+            app,
+            caller,
+            can_decline,
+        } => {
+            let app_name = app.unwrap_or_else(|| "Telepon".into());
+            info!(
+                from = %from_name,
+                node_id = %from_node_id,
+                state = %state,
+                app = %app_name,
+                "received incoming call state"
+            );
+            match state.as_str() {
+                "ringing" => {
+                    let caller_name = caller.unwrap_or_else(|| "Penelepon".into());
+                    crate::notif::upsert_call(crate::notif::ActiveCall {
+                        key,
+                        app: app_name.clone(),
+                        caller: caller_name.clone(),
+                        can_decline,
+                        from_node_id: from_node_id.to_string(),
+                        from_name: from_name.to_string(),
+                        ts_ms: crate::clip::now_ms(),
+                    });
+                    notify_local(&app_name, &format!("{caller_name} menelepon"));
+                }
+                "ended" => {
+                    crate::notif::remove_call(from_node_id, &key);
+                }
+                other => {
+                    warn!("ignoring unknown call_state '{other}' from {from_name}");
+                }
+            }
+        }
+        AppCommand::CallAction { .. } => {
+            return Err(anyhow!("call actions are only handled on phone peers"));
         }
         AppCommand::Launch { alias } => {
             info!(

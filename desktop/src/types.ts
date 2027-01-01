@@ -77,6 +77,16 @@ export interface MirroredNotif {
   from_name: string;
 }
 
+export interface ActiveCall {
+  key: string;
+  app: string;
+  caller: string;
+  can_decline: boolean;
+  from_node_id: string;
+  from_name: string;
+  ts_ms: number;
+}
+
 export interface BridgeSettings {
   drop_dir: string;
   backup_dir: string;

@@ -7,7 +7,7 @@ import { Applications, Control, Monitor } from "./pages/peer";
 import { Notifications } from "./pages/notifications";
 import { Clipboard, Files, Screen } from "./pages/workspace";
 import { Automation, Settings, Terminal } from "./pages/system";
-import type { BridgeSettings, Ctx, PeerView, Shot, TabId, Transfer } from "./types";
+import type { ActiveCall, BridgeSettings, Ctx, PeerView, Shot, TabId, Transfer } from "./types";
 import { Btn, Icon, formatBytes } from "./ui";
 
 const NAV: { group: string; items: { id: TabId; label: string; icon: IconName }[] }[] = [
@@ -57,6 +57,7 @@ export default function App() {
   const [settings, setSettings] = useState<BridgeSettings | null>(null);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [shot, setShot] = useState<Shot | null>(null);
+  const [calls, setCalls] = useState<ActiveCall[]>([]);
   const [toast, setToast] = useState<{ id: number; kind: "ok" | "err" | "info"; text: string } | null>(null);
   const nextId = useRef(1);
 
@@ -95,6 +96,16 @@ export default function App() {
   }, [notify]);
 
   useEffect(reloadSettings, [reloadSettings]);
+
+  const loadCalls = useCallback(() => {
+    invoke<ActiveCall[]>("list_active_calls").then(setCalls, () => {});
+  }, []);
+
+  useEffect(() => {
+    loadCalls();
+    const timer = window.setInterval(loadCalls, 1500);
+    return () => window.clearInterval(timer);
+  }, [loadCalls]);
 
   const saveSetting: Ctx["saveSetting"] = (key, value) => {
     invoke<BridgeSettings>("set_setting", { key, value }).then(
@@ -152,6 +163,14 @@ export default function App() {
   };
 
   const peer = peers.find((p) => p.record.name === name) ?? null;
+  const onlineIds = new Set(peers.filter((p) => p.presence.state === "online").map((p) => p.record.node_id));
+  const activeCalls = calls.filter((c) => onlineIds.has(c.from_node_id));
+  const handleCallAction = async (call: ActiveCall, action: "decline" | "silence") => {
+    const label = action === "decline" ? `Declined call from ${call.caller}` : `Silenced ringer on ${call.from_name}`;
+    if (await run("send_call_action", { peer: call.from_node_id, key: call.key, action }, label)) {
+      loadCalls();
+    }
+  };
   const ctx: Ctx = {
     peers,
     peer,
@@ -251,6 +270,34 @@ export default function App() {
             {`Cannot reach koyukid: ${ipcError}`}
           </div>
         )}
+        {activeCalls.map((call) => (
+          <section className="card marked" role="alert" key={`${call.from_node_id}:${call.key}`}>
+            <div className="between" style={{ flexWrap: "wrap" }}>
+              <div className="row" style={{ gap: 12 }}>
+                <span className="icon-box">
+                  <Icon name="call" size={20} />
+                </span>
+                <div>
+                  <div className="row">
+                    <h3>{call.caller}</h3>
+                    <span className="badge soft">{call.app}</span>
+                  </div>
+                  <span className="sub">{`Incoming call on ${call.from_name}`}</span>
+                </div>
+              </div>
+              <div className="row">
+                <Btn icon="volume_off" onClick={() => handleCallAction(call, "silence")}>
+                  Senyapkan
+                </Btn>
+                {call.can_decline && (
+                  <Btn icon="call_end" look="danger" onClick={() => handleCallAction(call, "decline")}>
+                    Tolak
+                  </Btn>
+                )}
+              </div>
+            </div>
+          </section>
+        ))}
         {/* A new key per peer drops the old peer's data and any answer still on its way. */}
         <Page key={`${tab}:${name}`} ctx={ctx} />
       </main>

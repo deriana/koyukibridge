@@ -2671,6 +2671,8 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
