@@ -225,6 +225,10 @@ pub fn apply_incoming_clip(
             otp = %otp,
             "Auto-OTP received — copied code to clipboard"
         );
+        crate::app::notify_local(
+            &format!("Koyuki OTP ({from_name})"),
+            &format!("Kode {otp} sudah disalin ke clipboard"),
+        );
     } else {
         info!(
             from = %from_name,

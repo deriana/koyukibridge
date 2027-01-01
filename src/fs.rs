@@ -151,6 +151,13 @@ pub async fn receive_drop_stream(
         bytes = total,
         "Koyuki Drop received"
     );
+    crate::app::notify_local(
+        &format!("Koyuki Drop ({})", notice.from_name),
+        &format!(
+            "{} ({total} bytes)",
+            dest.file_name().unwrap_or_default().to_string_lossy()
+        ),
+    );
     Ok(dest)
 }
 
