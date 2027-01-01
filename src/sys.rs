@@ -1,0 +1,373 @@
+//! System stats, Wake-on-LAN, and allowlisted power actions over `koyuki.sys`.
+
+use anyhow::{Context, Result, anyhow};
+use futures_util::{SinkExt, StreamExt};
+use koyuki_ipc::IpcClient;
+use serde::{Deserialize, Serialize};
+use std::net::UdpSocket;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tracing::info;
+
+pub const CHANNEL_SYS: &str = "koyuki.sys";
+
+fn default_sys_channel() -> String {
+    CHANNEL_SYS.to_string()
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+    Lock,
+    Sleep,
+    Reboot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SysCommand {
+    StatsRequest {
+        request_id: String,
+        #[serde(default = "default_sys_channel")]
+        reply_channel: String,
+    },
+    WakeOnLan {
+        mac: String,
+        #[serde(default)]
+        broadcast: Option<String>,
+    },
+    Power {
+        action: PowerAction,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SysStats {
+    pub os: String,
+    pub hostname: String,
+    pub cpu_info: String,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+    pub disk_free_gb: u64,
+    pub disk_total_gb: u64,
+    pub battery_percent: Option<u8>,
+    pub gpu: Option<String>,
+}
+
+static SYS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn new_request_id() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = SYS_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("sys-{}-{ms}-{seq}", std::process::id())
+}
+
+pub fn reply_channel_for(request_id: &str) -> String {
+    format!("{CHANNEL_SYS}.{request_id}")
+}
+
+/// Build a 102-byte Wake-on-LAN magic packet from `AA:BB:CC:DD:EE:FF` or `AA-BB-CC-DD-EE-FF`.
+pub fn build_wol_packet(mac: &str) -> Result<[u8; 102]> {
+    let parts: Vec<&str> = mac.split([':', '-']).collect();
+    if parts.len() != 6 {
+        return Err(anyhow!("invalid MAC address '{mac}' (expected 6 hex octets)"));
+    }
+    let mut addr = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        if part.len() != 2 {
+            return Err(anyhow!("invalid MAC octet '{part}' in '{mac}'"));
+        }
+        addr[i] = u8::from_str_radix(part, 16)
+            .with_context(|| format!("invalid hex octet '{part}' in '{mac}'"))?;
+    }
+    let mut pkt = [0xFFu8; 102];
+    for i in 0..16 {
+        let start = 6 + i * 6;
+        pkt[start..start + 6].copy_from_slice(&addr);
+    }
+    Ok(pkt)
+}
+
+/// Broadcast a Wake-on-LAN magic packet over UDP port 9.
+pub fn send_wol(mac: &str, broadcast: Option<&str>) -> Result<()> {
+    let pkt = build_wol_packet(mac)?;
+    let target = broadcast.unwrap_or("255.255.255.255");
+    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    sock.set_broadcast(true)?;
+    sock.send_to(&pkt, (target, 9))
+        .with_context(|| format!("failed to send WoL packet to {target}:9"))?;
+    info!(mac = %mac, broadcast = %target, "sent Wake-on-LAN magic packet");
+    Ok(())
+}
+
+/// Execute an allowlisted local power action.
+pub fn execute_power_action(action: PowerAction) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    let (cmd, args): (&str, &[&str]) = match action {
+        PowerAction::Lock => ("rundll32.exe", &["user32.dll,LockWorkStation"]),
+        PowerAction::Sleep => ("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"]),
+        PowerAction::Reboot => ("shutdown", &["/r", "/t", "5"]),
+    };
+
+    #[cfg(target_os = "linux")]
+    let (cmd, args): (&str, &[&str]) = match action {
+        PowerAction::Lock => ("loginctl", &["lock-session"]),
+        PowerAction::Sleep => ("systemctl", &["suspend"]),
+        PowerAction::Reboot => ("systemctl", &["reboot"]),
+    };
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    return Err(anyhow!("power action {action:?} unsupported on this OS"));
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let status = std::process::Command::new(cmd).args(args).status()?;
+        if !status.success() {
+            return Err(anyhow!("power command `{cmd}` exited with {status}"));
+        }
+        Ok(())
+    }
+}
+
+fn query_nvidia_gpu() -> Option<String> {
+    let out = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,temperature.gpu,utilization.gpu",
+            "--format=csv,noheader",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Collect a lightweight local system stats snapshot using built-in OS tools.
+pub fn collect_stats() -> Result<SysStats> {
+    let gpu = query_nvidia_gpu();
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "unknown".into());
+
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let mut total_kb = 0u64;
+        let mut avail_kb = 0u64;
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
+        }
+        let ram_total_mb = total_kb / 1024;
+        let ram_used_mb = total_kb.saturating_sub(avail_kb) / 1024;
+
+        let loadavg = std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().map(|v| format!("load {v}")))
+            .unwrap_or_else(|| "unknown".into());
+
+        let (disk_total_gb, disk_free_gb) = std::process::Command::new("df")
+            .args(["-Pk", "/"])
+            .output()
+            .ok()
+            .and_then(|out| {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                let cols: Vec<&str> = txt.lines().nth(1)?.split_whitespace().collect();
+                let total_kb: u64 = cols.get(1)?.parse().ok()?;
+                let avail_kb: u64 = cols.get(3)?.parse().ok()?;
+                Some((total_kb / 1_048_576, avail_kb / 1_048_576))
+            })
+            .unwrap_or((0, 0));
+
+        let battery_percent = std::fs::read_dir("/sys/class/power_supply")
+            .ok()
+            .and_then(|mut entries| {
+                entries.find_map(|e| {
+                    let p = e.ok()?.path();
+                    if p.file_name()?.to_string_lossy().starts_with("BAT") {
+                        std::fs::read_to_string(p.join("capacity"))
+                            .ok()?
+                            .trim()
+                            .parse::<u8>()
+                            .ok()
+                    } else {
+                        None
+                    }
+                })
+            });
+
+        Ok(SysStats {
+            os: "linux".into(),
+            hostname,
+            cpu_info: loadavg,
+            ram_used_mb,
+            ram_total_mb,
+            disk_free_gb,
+            disk_total_gb,
+            battery_percent,
+            gpu,
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = "$os=Get-CimInstance Win32_OperatingSystem; \
+            $cpu=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; \
+            $d=Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\"; \
+            $bat=(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1).EstimatedChargeRemaining; \
+            @{cpu=[math]::Round($cpu); \
+              ram_total_mb=[math]::Round($os.TotalVisibleMemorySize/1024); \
+              ram_used_mb=[math]::Round(($os.TotalVisibleMemorySize-$os.FreePhysicalMemory)/1024); \
+              disk_total_gb=[math]::Round($d.Size/1GB); \
+              disk_free_gb=[math]::Round($d.FreeSpace/1GB); \
+              battery=$bat} | ConvertTo-Json -Compress";
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+            .context("failed to collect Windows system stats")?;
+        if !out.status.success() {
+            return Err(anyhow!("PowerShell stats query exited with {}", out.status));
+        }
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        Ok(SysStats {
+            os: "windows".into(),
+            hostname,
+            cpu_info: format!("{}%", v["cpu"].as_u64().unwrap_or(0)),
+            ram_used_mb: v["ram_used_mb"].as_u64().unwrap_or(0),
+            ram_total_mb: v["ram_total_mb"].as_u64().unwrap_or(0),
+            disk_free_gb: v["disk_free_gb"].as_u64().unwrap_or(0),
+            disk_total_gb: v["disk_total_gb"].as_u64().unwrap_or(0),
+            battery_percent: v["battery"].as_u64().map(|b| b.min(100) as u8),
+            gpu,
+        })
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Ok(SysStats {
+            os: std::env::consts::OS.into(),
+            hostname,
+            cpu_info: "unknown".into(),
+            ram_used_mb: 0,
+            ram_total_mb: 0,
+            disk_free_gb: 0,
+            disk_total_gb: 0,
+            battery_percent: None,
+            gpu,
+        })
+    }
+}
+
+/// Handle an incoming `koyuki.sys` message.
+pub async fn handle_sys_message(
+    client: &IpcClient,
+    from_node_id: &str,
+    from_name: &str,
+    raw: &[u8],
+) -> Result<()> {
+    let cmd: SysCommand = serde_json::from_slice(raw)?;
+    match cmd {
+        SysCommand::StatsRequest {
+            request_id,
+            reply_channel,
+        } => {
+            let stats = tokio::task::spawn_blocking(collect_stats).await??;
+            let body = serde_json::to_vec(&stats)?;
+            let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
+            ws.send(WsMessage::Binary(body.into())).await?;
+            let _ = ws.close(None).await;
+            info!(
+                to = %from_name,
+                node_id = %from_node_id,
+                request_id = %request_id,
+                "sent system stats"
+            );
+        }
+        SysCommand::WakeOnLan { mac, broadcast } => {
+            send_wol(&mac, broadcast.as_deref())?;
+            info!(
+                from = %from_name,
+                node_id = %from_node_id,
+                mac = %mac,
+                "relayed Wake-on-LAN packet"
+            );
+        }
+        SysCommand::Power { action } => {
+            info!(
+                from = %from_name,
+                node_id = %from_node_id,
+                action = ?action,
+                "executing allowlisted power action"
+            );
+            tokio::task::spawn_blocking(move || execute_power_action(action)).await??;
+        }
+    }
+    Ok(())
+}
+
+/// Request live system stats from an online peer over a unique reply channel.
+pub async fn request_sys_stats(client: &IpcClient, peer: &str) -> Result<SysStats> {
+    let request_id = new_request_id();
+    let reply_channel = reply_channel_for(&request_id);
+    let req_bytes = serde_json::to_vec(&SysCommand::StatsRequest {
+        request_id,
+        reply_channel: reply_channel.clone(),
+    })?;
+
+    let accept_client = client.clone();
+    let accept_channel = reply_channel.clone();
+    let accept_task = tokio::spawn(async move { accept_client.accept_stream(&accept_channel).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.send_message(peer, CHANNEL_SYS, req_bytes).await?;
+
+    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(15), accept_task)
+        .await
+        .context("timed out waiting for system stats stream")???;
+
+    let mut buf = Vec::new();
+    while let Some(frame) = ws.next().await {
+        match frame? {
+            WsMessage::Binary(bytes) => buf.extend_from_slice(&bytes),
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_wol_packet_formats_102_bytes_correctly() {
+        let pkt = build_wol_packet("AA:BB:CC:DD:EE:FF").unwrap();
+        assert_eq!(&pkt[..6], &[0xFF; 6]);
+        for i in 0..16 {
+            assert_eq!(
+                &pkt[6 + i * 6..6 + (i + 1) * 6],
+                &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+            );
+        }
+        assert!(build_wol_packet("aa-bb-cc-dd-ee-ff").is_ok());
+        assert!(build_wol_packet("bad-mac").is_err());
+        assert!(build_wol_packet("ZZ:00:00:00:00:00").is_err());
+    }
+
+    #[test]
+    fn sys_reply_channel_is_unique_and_valid_len() {
+        let a = new_request_id();
+        let b = new_request_id();
+        assert_ne!(a, b);
+        assert!(reply_channel_for(&a).len() <= 128);
+    }
+}
