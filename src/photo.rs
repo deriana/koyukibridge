@@ -141,6 +141,14 @@ pub async fn receive_photo_backup(
     Ok(Some(dest))
 }
 
+fn is_skip_ack(msg: &WsMessage) -> bool {
+    match msg {
+        WsMessage::Text(txt) => txt.trim() == "skip",
+        WsMessage::Binary(bytes) => bytes.trim_ascii() == b"skip",
+        _ => false,
+    }
+}
+
 /// Upload a photo to `peer`'s `koyuki.photo` backup folder over `ByteStream`.
 pub async fn send_photo_backup(
     client: &IpcClient,
@@ -160,9 +168,9 @@ pub async fn send_photo_backup(
         size,
     })?;
     let mut ws = client.open_stream(peer_node_id, CHANNEL_PHOTO, &meta).await?;
-    if let Ok(Some(Ok(WsMessage::Text(ack)))) =
+    if let Ok(Some(Ok(ack))) =
         tokio::time::timeout(Duration::from_secs(5), ws.next()).await
-        && ack.as_str() == "skip"
+        && is_skip_ack(&ack)
     {
         let _ = ws.close(None).await;
         info!(file = %sanitize_filename(name), "photo backup skipped (already exists on peer)");
@@ -285,5 +293,14 @@ mod tests {
         assert!(is_photo_filename("frame.png"));
         assert!(!is_photo_filename("notes.pdf"));
         assert!(!is_photo_filename("script.sh"));
+    }
+
+    #[test]
+    fn is_skip_ack_handles_text_and_binary_frames() {
+        assert!(is_skip_ack(&WsMessage::Text("skip".into())));
+        assert!(is_skip_ack(&WsMessage::Binary(b"skip".to_vec().into())));
+        assert!(!is_skip_ack(&WsMessage::Text("ok".into())));
+        assert!(!is_skip_ack(&WsMessage::Binary(b"ok".to_vec().into())));
+        assert!(!is_skip_ack(&WsMessage::Close(None)));
     }
 }
