@@ -1,16 +1,22 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use koyukibridge::clip::load_history;
+use koyukibridge::clip::{
+    clear_history_at, default_history_path, delete_history_item_at, load_history,
+    pin_history_item_at,
+};
+use koyukibridge::config::{apply_setting_kv, default_config_path, load_settings, save_settings_to};
 use koyukibridge::fs::default_drop_dir;
 use koyukibridge::ipc::build_ipc_client;
-use koyukibridge::remote::MediaAction;
+use koyukibridge::remote::{InputAction, MediaAction};
 use koyukibridge::sys::{PowerAction, send_wol};
 use koyukibridge::{
-    backup_photo_checked, drop_file_checked, list_remote_fs_checked, list_remote_photos_checked,
-    peek_screen_checked, pull_remote_fs_checked, request_screenshot_checked,
-    request_sys_stats_checked, run_standalone_daemon, send_launch_checked, send_media_checked,
-    send_notify_checked, send_open_url_checked, send_power_checked, send_wol_checked,
-    ssh_checked, ssh_proxy_checked,
+    backup_photo_checked, drop_file_checked, fs_delete_checked, fs_mkdir_checked,
+    fs_rename_checked, list_remote_apps_checked, list_remote_fs_checked,
+    list_remote_photos_checked, peek_screen_checked, pull_remote_fs_checked,
+    pull_remote_photo_checked, request_caps_checked, request_screenshot_checked,
+    request_sys_stats_checked, run_standalone_daemon, send_input_checked, send_launch_checked,
+    send_media_checked, send_notify_checked, send_open_url_checked, send_power_checked,
+    send_ring_checked, send_wol_checked, ssh_checked, ssh_proxy_checked, ssh_stdio_checked,
 };
 use std::path::PathBuf;
 use tracing::info;
@@ -44,6 +50,7 @@ impl From<PowerArg> for PowerAction {
 #[derive(Clone, Copy, ValueEnum)]
 enum MediaArg {
     PlayPause,
+    Stop,
     Next,
     Prev,
     VolUp,
@@ -55,6 +62,7 @@ impl From<MediaArg> for MediaAction {
     fn from(v: MediaArg) -> Self {
         match v {
             MediaArg::PlayPause => Self::PlayPause,
+            MediaArg::Stop => Self::Stop,
             MediaArg::Next => Self::Next,
             MediaArg::Prev => Self::Prev,
             MediaArg::VolUp => Self::VolUp,
@@ -73,7 +81,12 @@ enum Command {
         #[arg(long)]
         no_clip: bool,
     },
-    /// Send a file to an online peer over `koyuki.fs` ByteStream.
+    /// Show or update persistent `bridge.toml` settings (`koyukibridge config [key value]`).
+    Config {
+        key: Option<String>,
+        value: Option<String>,
+    },
+    /// Send a file or folder to an online peer over `koyuki.fs` ByteStream (resume & progress).
     Drop { peer: String, file: PathBuf },
     /// List directory entries inside a peer's home directory (`koyuki.fs`).
     Ls { peer: String, path: Option<String> },
@@ -84,10 +97,33 @@ enum Command {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Create a directory inside a peer's home directory (`koyuki.fs`).
+    Mkdir { peer: String, path: String },
+    /// Rename a file or directory inside a peer's home directory (`koyuki.fs`).
+    Rename {
+        peer: String,
+        from: String,
+        to: String,
+    },
+    /// Delete a file or directory inside a peer's home directory (`koyuki.fs`).
+    Rm { peer: String, path: String },
     /// Show recent local clipboard history (`koyuki.clip`).
     ClipHistory {
         #[arg(short, long, default_value_t = 20)]
         limit: usize,
+    },
+    /// Pin or unpin a clipboard history entry by index.
+    ClipPin {
+        index: usize,
+        #[arg(long)]
+        unpin: bool,
+    },
+    /// Delete a clipboard history entry by index.
+    ClipRm { index: usize },
+    /// Clear local clipboard history (keeps pinned items unless `--all` is passed).
+    ClipClear {
+        #[arg(long)]
+        all: bool,
     },
     /// Request a PNG screenshot from an online peer over `koyuki.remote`.
     Shot {
@@ -95,7 +131,7 @@ enum Command {
         #[arg(short, long, default_value = "koyuki-shot.png")]
         out: PathBuf,
     },
-    /// Stream a bounded live screen peek from an online peer (`koyuki.remote`).
+    /// Stream a bounded live screen peek from an online peer (`koyuki.remote`, delta-skip).
     Peek {
         peer: String,
         #[arg(long, default_value_t = 5)]
@@ -105,8 +141,18 @@ enum Command {
         #[arg(short, long, default_value = "koyuki-peek")]
         out: PathBuf,
     },
+    /// Send a virtual mouse move or keyboard input to an online peer (`koyuki.remote`).
+    Input {
+        peer: String,
+        /// `move`, `click`, `scroll`, `type`, or `combo`.
+        kind: String,
+        /// Value (`dx,dy` for move, button for click, dy for scroll, text/keys otherwise).
+        value: String,
+    },
     /// Query live CPU/RAM/disk/battery/GPU stats from an online peer (`koyuki.sys`).
     Sys { peer: String },
+    /// Query engine version & supported capabilities from an online peer (`koyuki.sys`).
+    Caps { peer: String },
     /// Send a Wake-on-LAN packet locally (`local`) or relayed via an online peer (`koyuki.sys`).
     Wol {
         peer: String,
@@ -122,8 +168,16 @@ enum Command {
     },
     /// Open an http(s) URL in the default browser on an online peer (`koyuki.app`).
     Open { peer: String, url: String },
+    /// List allowlisted app aliases configured on an online peer (`koyuki.app`).
+    Apps { peer: String },
     /// Launch an allowlisted app alias on an online peer (`koyuki.app`).
     Launch { peer: String, alias: String },
+    /// Ring an online peer with a short alert sound (`koyuki.app`).
+    Ring {
+        peer: String,
+        #[arg(short, long, default_value_t = 3)]
+        seconds: u32,
+    },
     /// Send a desktop notification to an online peer (`koyuki.app`).
     Notify {
         peer: String,
@@ -142,13 +196,19 @@ enum Command {
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
     },
+    /// Pull a photo by filename from a peer's Pictures/KoyukiBackup folder (`koyuki.photo`).
+    PullPhoto {
+        peer: String,
+        name: String,
+        #[arg(short, long)]
+        out: PathBuf,
+    },
     /// Back up a photo file to a peer's Pictures/KoyukiBackup folder (`koyuki.photo`).
     BackupPhoto { peer: String, file: PathBuf },
     /// Open an interactive SSH session to an online peer in one command (`koyuki.term`).
-    Ssh {
-        peer: String,
-        user: Option<String>,
-    },
+    Ssh { peer: String, user: Option<String> },
+    /// Bridge stdin/stdout to a peer's port 22 (for OpenSSH `ProxyCommand`).
+    SshStdio { peer: String },
     /// Start a local TCP proxy tunneled over `koyuki.term` to a peer's `127.0.0.1:22`.
     SshProxy {
         peer: String,
@@ -174,10 +234,25 @@ async fn main() -> Result<()> {
         Command::Run { drop_dir, no_clip } => {
             run_standalone_daemon(drop_dir.unwrap_or_else(default_drop_dir), no_clip).await
         }
+        Command::Config { key, value } => {
+            let path = default_config_path();
+            let mut settings = load_settings();
+            match (key, value) {
+                (Some(k), Some(v)) => {
+                    apply_setting_kv(&mut settings, &k, &v)?;
+                    save_settings_to(&path, &settings)?;
+                    info!("updated {} = {} in {}", k, v, path.display());
+                }
+                _ => {
+                    println!("{}", serde_json::to_string_pretty(&settings)?);
+                }
+            }
+            Ok(())
+        }
         Command::Drop { peer, file } => {
             let client = build_ipc_client()?;
-            let sent = drop_file_checked(&client, &peer, &file).await?;
-            info!("sent {} ({sent} bytes) to {peer}", file.display());
+            let (count, sent) = drop_file_checked(&client, &peer, &file).await?;
+            info!("sent {count} file(s) ({sent} bytes) to {peer}");
             Ok(())
         }
         Command::Ls { peer, path } => {
@@ -196,9 +271,42 @@ async fn main() -> Result<()> {
             info!("pulled {remote_path} from {peer} to {} ({bytes} bytes)", out.display());
             Ok(())
         }
+        Command::Mkdir { peer, path } => {
+            let client = build_ipc_client()?;
+            fs_mkdir_checked(&client, &peer, &path).await?;
+            info!("created '{path}' on {peer}");
+            Ok(())
+        }
+        Command::Rename { peer, from, to } => {
+            let client = build_ipc_client()?;
+            fs_rename_checked(&client, &peer, &from, &to).await?;
+            info!("renamed '{from}' -> '{to}' on {peer}");
+            Ok(())
+        }
+        Command::Rm { peer, path } => {
+            let client = build_ipc_client()?;
+            fs_delete_checked(&client, &peer, &path).await?;
+            info!("deleted '{path}' on {peer}");
+            Ok(())
+        }
         Command::ClipHistory { limit } => {
             let items = load_history(limit);
             println!("{}", serde_json::to_string_pretty(&items)?);
+            Ok(())
+        }
+        Command::ClipPin { index, unpin } => {
+            pin_history_item_at(&default_history_path(), index, !unpin)?;
+            info!("updated pin state for history item {index}");
+            Ok(())
+        }
+        Command::ClipRm { index } => {
+            delete_history_item_at(&default_history_path(), index)?;
+            info!("removed history item {index}");
+            Ok(())
+        }
+        Command::ClipClear { all } => {
+            let removed = clear_history_at(&default_history_path(), !all)?;
+            info!("cleared {removed} history item(s)");
             Ok(())
         }
         Command::Shot { peer, out } => {
@@ -218,10 +326,35 @@ async fn main() -> Result<()> {
             info!("received {got} peek frame(s) from {peer} in {}", out.display());
             Ok(())
         }
+        Command::Input { peer, kind, value } => {
+            let action = match kind.as_str() {
+                "move" => {
+                    let mut parts = value.split(',');
+                    let dx: i32 = parts.next().unwrap_or("0").trim().parse()?;
+                    let dy: i32 = parts.next().unwrap_or("0").trim().parse()?;
+                    InputAction::MouseMove { dx, dy }
+                }
+                "click" => InputAction::MouseClick { button: value },
+                "scroll" => InputAction::MouseScroll { dy: value.trim().parse()? },
+                "type" => InputAction::KeyType { text: value },
+                "combo" => InputAction::KeyCombo { keys: value },
+                other => anyhow::bail!("unknown input kind '{other}'"),
+            };
+            let client = build_ipc_client()?;
+            send_input_checked(&client, &peer, action).await?;
+            info!("sent input '{kind}' to {peer}");
+            Ok(())
+        }
         Command::Sys { peer } => {
             let client = build_ipc_client()?;
             let stats = request_sys_stats_checked(&client, &peer).await?;
             println!("{}", serde_json::to_string_pretty(&stats)?);
+            Ok(())
+        }
+        Command::Caps { peer } => {
+            let client = build_ipc_client()?;
+            let caps = request_caps_checked(&client, &peer).await?;
+            println!("{}", serde_json::to_string_pretty(&caps)?);
             Ok(())
         }
         Command::Wol {
@@ -250,10 +383,22 @@ async fn main() -> Result<()> {
             info!("handed off URL to {peer}: {url}");
             Ok(())
         }
+        Command::Apps { peer } => {
+            let client = build_ipc_client()?;
+            let apps = list_remote_apps_checked(&client, &peer).await?;
+            println!("{}", serde_json::to_string_pretty(&apps)?);
+            Ok(())
+        }
         Command::Launch { peer, alias } => {
             let client = build_ipc_client()?;
             send_launch_checked(&client, &peer, &alias).await?;
             info!("launched '{alias}' on {peer}");
+            Ok(())
+        }
+        Command::Ring { peer, seconds } => {
+            let client = build_ipc_client()?;
+            send_ring_checked(&client, &peer, seconds).await?;
+            info!("rang {peer} ({seconds}s)");
             Ok(())
         }
         Command::Notify { peer, title, body } => {
@@ -274,6 +419,12 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&photos)?);
             Ok(())
         }
+        Command::PullPhoto { peer, name, out } => {
+            let client = build_ipc_client()?;
+            let bytes = pull_remote_photo_checked(&client, &peer, &name, &out).await?;
+            info!("pulled photo '{name}' from {peer} to {} ({bytes} bytes)", out.display());
+            Ok(())
+        }
         Command::BackupPhoto { peer, file } => {
             let client = build_ipc_client()?;
             let sent = backup_photo_checked(&client, &peer, &file).await?;
@@ -287,6 +438,10 @@ async fn main() -> Result<()> {
         Command::Ssh { peer, user } => {
             let client = build_ipc_client()?;
             ssh_checked(&client, &peer, user.as_deref()).await
+        }
+        Command::SshStdio { peer } => {
+            let client = build_ipc_client()?;
+            ssh_stdio_checked(&client, &peer).await
         }
         Command::SshProxy { peer, local_port } => {
             let client = build_ipc_client()?;
