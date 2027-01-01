@@ -1817,7 +1817,7 @@ dependencies = [
 
 [[package]]
 name = "koyuki-core"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "koyuki-ipc"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "koyuki-proto"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "koyukibridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",

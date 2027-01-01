@@ -1,21 +1,23 @@
 # koyukibridge
 
-Cross-platform continuity daemon (`Windows x86_64` + `Linux Arch/Hyprland`) built on top of `koyukid` / `koyuki-ipc`.
+Cross-platform continuity engine (`Windows x86_64` + `Linux Arch/Hyprland`) built on top of `koyukid` / `koyuki-ipc`.
+Can run embedded inside `koyukid` (`cargo build --release -p koyukid --features bridge`) for a **single background process**, plus thin CLI commands for one-shot actions.
 
-## v0.1 MVP Features
-- Persistent connection + exponential backoff auto-reconnect to `koyukid` Local IPC (`IpcClient`).
-- **Universal Clipboard + Auto-OTP** (`koyuki.clip`, echo anti-loop, plain-text & JSON compatible).
-- **Koyuki Drop** (`koyuki.fs` via QUIC↔WS `ByteStream`, basename sanitization, atomic `.part` save).
-- **Remote Screenshot** (`koyuki.remote`, `grim` on Hyprland/Wayland, PowerShell `System.Drawing` on Windows).
+## v0.2.0 Features
+- **Universal Clipboard + Auto-OTP** (`koyuki.clip`): plain-text & JSON, CRLF-safe anti-loop, auto-copy bare OTP code, desktop notification, offline warning.
+- **Koyuki Drop** (`koyuki.fs`): QUIC↔WS `ByteStream`, basename sanitization, atomic `.part` save, desktop notification.
+- **Remote Screenshot & Media Keys** (`koyuki.remote`): concurrent-safe unique reply channel, `grim`/`scrot` (Linux) + PowerShell `System.Drawing` (Windows), `play-pause`/`next`/`prev`/`vol-up`/`vol-down`/`mute`.
+- **System Stats, WoL & Power** (`koyuki.sys`): CPU/RAM/disk/battery/GPU snapshot, Wake-on-LAN magic packet, allowlisted `lock`/`sleep`/`reboot`.
+- **URL Handoff & Desktop Notify** (`koyuki.app`): validated `http(s)://` browser handoff & native notifications (`notify-send` / Windows balloon).
 
-## Usage
+## CLI Examples
 ```bash
-# Run bridge daemon (connects to running koyukid)
-koyukibridge run
-
-# Send a file via Koyuki Drop
 koyukibridge drop laptop-linux ./notes.pdf
-
-# Request a screenshot from a peer
 koyukibridge shot pc-win -o screen.png
+koyukibridge sys laptop-linux
+koyukibridge wol laptop-linux AA:BB:CC:DD:EE:FF
+koyukibridge power laptop-linux lock
+koyukibridge open laptop-linux https://github.com/deriana/koyuki
+koyukibridge notify laptop-linux "Koyuki" "Halo dari PC"
+koyukibridge media pc-win play-pause
 ```
