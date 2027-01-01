@@ -70,6 +70,7 @@ pub fn local_caps() -> BridgeCaps {
         "remote_peek_delta",
         "remote_media",
         "remote_input",
+        "power_lock",
         "app_launch",
         "app_notify",
         "app_ring",

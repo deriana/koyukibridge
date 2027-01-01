@@ -92,6 +92,12 @@ export function Control({ ctx }: { ctx: Ctx }) {
 
   const presence = ctx.peer?.presence;
   const s = stats.data && readStats(stats.data);
+  const features = caps.data?.features ?? null;
+  const hasFeature = (feature: string) => features?.includes(feature) ?? false;
+  const showLock = hasFeature("power_lock");
+  const showRing = features === null || hasFeature("app_ring");
+  const showMedia = hasFeature("remote_media");
+  const showApps = hasFeature("app_launch");
   return (
     <>
       <PageHead
@@ -138,7 +144,11 @@ export function Control({ ctx }: { ctx: Ctx }) {
                   <span className="sub">{stats.data.os}</span>
                 </Tile>
                 <Tile label="CPU load" value={stats.data.cpu_info}>
-                  {s.cpuPercent === null ? <span className="sub">1 min average</span> : <Meter value={s.cpuPercent} />}
+                  {s.cpuPercent === null ? (
+                    <span className="sub">{stats.data.cpu_info.startsWith("load ") ? "1 min average" : "Device"}</span>
+                  ) : (
+                    <Meter value={s.cpuPercent} />
+                  )}
                 </Tile>
                 <Tile label="RAM usage" value={s.ram}>
                   <Meter value={s.ramUsed} />
@@ -164,56 +174,64 @@ export function Control({ ctx }: { ctx: Ctx }) {
             <section className="card">
               <h2>Quick actions</h2>
               <div className="row">
-                <Btn icon="lock" onClick={() => run("send_power", { peer, action: "lock" }, `Locked ${peer}`)}>
-                  Lock screen
-                </Btn>
+                {showLock && (
+                  <Btn icon="lock" onClick={() => run("send_power", { peer, action: "lock" }, `Locked ${peer}`)}>
+                    Lock screen
+                  </Btn>
+                )}
                 {caps.data?.can_unlock && (
                   <Btn icon="lock_open" onClick={() => run("send_power", { peer, action: "unlock" }, `Unlocked ${peer}`)}>
                     Unlock screen
                   </Btn>
                 )}
-                <Btn
-                  icon="notifications_active"
-                  onClick={() => run("ring_peer", { peer, seconds: 3 }, `Ringing ${peer} for 3 seconds`)}
-                >
-                  Ring device
-                </Btn>
+                {showRing && (
+                  <Btn
+                    icon="notifications_active"
+                    onClick={() => run("ring_peer", { peer, seconds: 3 }, `Ringing ${peer} for 3 seconds`)}
+                  >
+                    Ring device
+                  </Btn>
+                )}
               </div>
-              <div className="section">
-                <h3>Media controls</h3>
-                <div className="row">
-                  {MEDIA.map((m) => (
-                    <Btn
-                      key={m.action}
-                      icon={m.icon}
-                      look={m.action === "play_pause" ? "soft" : ""}
-                      onClick={() => run("send_media", { peer, action: m.action }, `Sent ${m.label} to ${peer}`)}
-                    >
-                      {m.label}
-                    </Btn>
-                  ))}
+              {showMedia && (
+                <div className="section">
+                  <h3>Media controls</h3>
+                  <div className="row">
+                    {MEDIA.map((m) => (
+                      <Btn
+                        key={m.action}
+                        icon={m.icon}
+                        look={m.action === "play_pause" ? "soft" : ""}
+                        onClick={() => run("send_media", { peer, action: m.action }, `Sent ${m.label} to ${peer}`)}
+                      >
+                        {m.label}
+                      </Btn>
+                    ))}
+                  </div>
                 </div>
-              </div>
-              <div className="section">
-                <div className="between">
-                  <h3>Allowlisted apps</h3>
-                  <span className="mono sub">bridge-apps.json</span>
+              )}
+              {showApps && (
+                <div className="section">
+                  <div className="between">
+                    <h3>Allowlisted apps</h3>
+                    <span className="mono sub">bridge-apps.json</span>
+                  </div>
+                  <Status load={apps} what="apps" empty={apps.data?.length === 0 && `No apps are allowed on ${peer}.`} />
+                  <div className="row">
+                    {apps.data?.map((alias) => (
+                      <button
+                        key={alias}
+                        type="button"
+                        className="btn mono"
+                        onClick={() => run("launch_app", { peer, alias }, `Launched ${alias} on ${peer}`)}
+                      >
+                        <Icon name={appIcon(alias)} size={16} className="accent" />
+                        {alias}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <Status load={apps} what="apps" empty={apps.data?.length === 0 && `No apps are allowed on ${peer}.`} />
-                <div className="row">
-                  {apps.data?.map((alias) => (
-                    <button
-                      key={alias}
-                      type="button"
-                      className="btn mono"
-                      onClick={() => run("launch_app", { peer, alias }, `Launched ${alias} on ${peer}`)}
-                    >
-                      <Icon name={appIcon(alias)} size={16} className="accent" />
-                      {alias}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              )}
             </section>
 
             <section className="card">
@@ -330,7 +348,11 @@ export function Monitor({ ctx }: { ctx: Ctx }) {
                 </div>
               </section>
               <Gauge title="CPU" value={stats.data.cpu_info} meter={s.cpuPercent ?? undefined}>
-                {s.cpuPercent === null ? "Load average over the last minute" : "Average over all cores"}
+                {s.cpuPercent === null
+                  ? stats.data.cpu_info.startsWith("load ")
+                    ? "Load average over the last minute"
+                    : "Device runtime"
+                  : "Average over all cores"}
               </Gauge>
               <Gauge title="RAM usage" value={s.ram} meter={s.ramUsed}>
                 {`${s.ramUsed}% in use · ${s.ramFree} GB available`}
