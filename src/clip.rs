@@ -1,13 +1,17 @@
 //! Universal Clipboard + Auto-OTP over `koyuki.clip` with echo anti-loop protection.
 
 use crate::ipc::online_peers;
-use anyhow::Result;
-use arboard::Clipboard;
+use anyhow::{Result, anyhow};
+use arboard::{Clipboard, ImageData};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use koyuki_ipc::IpcClient;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -15,6 +19,8 @@ use tracing::{debug, info, warn};
 
 pub const CHANNEL_CLIP: &str = "koyuki.clip";
 pub const MAX_CLIP_BYTES: usize = 256 * 1024;
+pub const MAX_IMAGE_PNG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HISTORY_ITEMS: usize = 50;
 const ECHO_TTL: Duration = Duration::from_secs(10);
 const MAX_RECENT_HASHES: usize = 32;
 
@@ -52,6 +58,23 @@ pub enum ClipPacket {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
+    Image {
+        png_b64: String,
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        ts_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipHistoryEntry {
+    pub text: String,
+    pub ts_ms: u64,
+    pub source: String,
+    pub is_otp: bool,
 }
 
 impl ClipPacket {
@@ -60,6 +83,7 @@ impl ClipPacket {
         match self {
             Self::Clip { text, otp, .. } => otp.as_deref().unwrap_or(text),
             Self::Otp { otp, .. } => otp,
+            Self::Image { .. } => "",
         }
     }
 
@@ -67,8 +91,95 @@ impl ClipPacket {
         match self {
             Self::Clip { otp, .. } => otp.as_deref(),
             Self::Otp { otp, .. } => Some(otp.as_str()),
+            Self::Image { .. } => None,
         }
     }
+}
+
+pub fn default_history_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("koyukibridge").join("history.json")
+}
+
+pub fn record_history_at(path: &Path, entry: ClipHistoryEntry) {
+    if entry.text.trim().is_empty() {
+        return;
+    }
+    let mut items: Vec<ClipHistoryEntry> = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if items.first().is_some_and(|head| head.text == entry.text) {
+        return;
+    }
+    items.insert(0, entry);
+    items.truncate(MAX_HISTORY_ITEMS);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec(&items) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+pub fn load_history(limit: usize) -> Vec<ClipHistoryEntry> {
+    let mut items: Vec<ClipHistoryEntry> = std::fs::read(default_history_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    items.truncate(limit.min(MAX_HISTORY_ITEMS));
+    items
+}
+
+pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(rgba)?;
+    }
+    if out.len() > MAX_IMAGE_PNG_BYTES {
+        return Err(anyhow!(
+            "clipboard image too large ({} bytes > {MAX_IMAGE_PNG_BYTES})",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+    if png_bytes.len() > MAX_IMAGE_PNG_BYTES {
+        return Err(anyhow!("incoming PNG exceeds {MAX_IMAGE_PNG_BYTES} bytes"));
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info()?;
+    let mut buf = vec![0u8; reader.output_buffer_size().ok_or_else(|| anyhow!("unknown PNG size"))?];
+    let info = reader.next_frame(&mut buf)?;
+    buf.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for px in buf.as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        other => return Err(anyhow!("unsupported PNG color type: {other:?}")),
+    };
+    Ok((rgba, info.width, info.height))
 }
 
 pub fn now_ms() -> u64 {
@@ -90,16 +201,22 @@ fn hash_text(s: &str) -> u64 {
 
 /// Parse a `koyuki.clip` payload (JSON `ClipPacket` or plain UTF-8 fallback from `koyuki send`).
 pub fn parse_incoming_clip(raw: &[u8]) -> Option<ClipPacket> {
-    if raw.is_empty() || raw.len() > MAX_CLIP_BYTES {
+    if raw.is_empty() || raw.len() > (MAX_IMAGE_PNG_BYTES * 2) {
         return None;
     }
     if let Ok(mut pkt) = serde_json::from_slice::<ClipPacket>(raw) {
-        if let ClipPacket::Clip { text, otp, .. } = &mut pkt
-            && otp.is_none()
-        {
-            *otp = extract_otp(text);
+        if let ClipPacket::Clip { text, otp, .. } = &mut pkt {
+            if text.len() > MAX_CLIP_BYTES {
+                return None;
+            }
+            if otp.is_none() {
+                *otp = extract_otp(text);
+            }
         }
         return Some(pkt);
+    }
+    if raw.len() > MAX_CLIP_BYTES {
+        return None;
     }
     let text = std::str::from_utf8(raw).ok()?.to_string();
     if text.trim().is_empty() {
@@ -208,19 +325,49 @@ impl LoopGuard {
     }
 }
 
-/// Apply an incoming `koyuki.clip` packet to the local OS clipboard while suppressing echo.
+/// Apply an incoming `koyuki.clip` packet (text, OTP, or PNG image) while suppressing echo.
 pub fn apply_incoming_clip(
     packet: &ClipPacket,
     from_name: &str,
     from_node_id: &str,
     guard: &Arc<Mutex<LoopGuard>>,
 ) -> Result<()> {
+    if let ClipPacket::Image { png_b64, .. } = packet {
+        let png_bytes = STANDARD.decode(png_b64)?;
+        let (rgba, width, height) = decode_png_to_rgba(&png_bytes)?;
+        let mut clipboard = Clipboard::new()?;
+        clipboard.set_image(ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: Cow::Owned(rgba),
+        })?;
+        info!(
+            from = %from_name,
+            node_id = %from_node_id,
+            width = width,
+            height = height,
+            bytes = png_bytes.len(),
+            "clipboard image synced from peer"
+        );
+        return Ok(());
+    }
+
     let target = packet.clipboard_text();
     if let Ok(mut g) = guard.lock() {
         g.record_remote(target, Instant::now());
     }
     let mut clipboard = Clipboard::new()?;
     clipboard.set_text(target.to_string())?;
+    let is_otp = packet.detected_otp().is_some();
+    record_history_at(
+        &default_history_path(),
+        ClipHistoryEntry {
+            text: target.to_string(),
+            ts_ms: now_ms(),
+            source: from_name.to_string(),
+            is_otp,
+        },
+    );
     if let Some(otp) = packet.detected_otp() {
         info!(
             from = %from_name,
@@ -281,10 +428,19 @@ pub async fn run_clipboard_watcher(
 
                 let pkt = ClipPacket::Clip {
                     otp: extract_otp(&text),
-                    text,
+                    text: text.clone(),
                     ts_ms: now_ms(),
                     source: Some(self_name.clone()),
                 };
+                record_history_at(
+                    &default_history_path(),
+                    ClipHistoryEntry {
+                        text,
+                        ts_ms: now_ms(),
+                        source: self_name.clone(),
+                        is_otp: pkt.detected_otp().is_some(),
+                    },
+                );
                 let Ok(payload) = serde_json::to_vec(&pkt) else { continue };
                 match online_peers(&client).await {
                     Ok(peers) if peers.is_empty() => {
@@ -373,5 +529,29 @@ mod tests {
 
         // After TTL expires, previously received remote text may broadcast again if user copies it.
         assert!(g.should_broadcast("line1\nline2", t0 + ECHO_TTL + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn png_roundtrip_and_history_dedup() {
+        let rgba = [255, 0, 0, 255, 0, 255, 0, 255];
+        let png = encode_rgba_to_png(&rgba, 2, 1).unwrap();
+        let (decoded, w, h) = decode_png_to_rgba(&png).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(decoded, rgba);
+
+        let path = std::env::temp_dir().join(format!("koyukibridge-hist-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let entry = ClipHistoryEntry {
+            text: "hello".into(),
+            ts_ms: 1,
+            source: "pc-win".into(),
+            is_otp: false,
+        };
+        record_history_at(&path, entry.clone());
+        record_history_at(&path, entry);
+        let saved: Vec<ClipHistoryEntry> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.len(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 }
