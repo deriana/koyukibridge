@@ -27,9 +27,10 @@ Panduan santai buat baca kode `koyukibridge` v0.3.0. Aturan emasnya tetap: **tid
 
 ---
 
-## 3. Catatan Keamanan Inti
-- **`koyuki.term`:** hanya mengizinkan port `22` ke `127.0.0.1` (tidak bisa dipakai port-scanning/pivoting).
-- **`koyuki.fs`:** `resolve_under_home()` wajib canonicalize dan cek `starts_with(home)`; `drop` sanitasi basename & simpan atomik `.part`.
-- **`koyuki.app`:** URL dibatasi `http://` / `https://` tanpa whitespace/control char; `launch` hanya dari allowlist `bridge-apps.json`.
-- **`koyuki.sys`:** power action dibatasi enum `Lock | Sleep | Reboot`.
-- **`koyuki.clip`:** Auto-OTP hanya jalan untuk pesan pendek (`<= 200` char, `<= 3` baris) supaya prompt/catatan panjang tidak pernah terpotong.
+## 3. Catatan Keamanan & Status Hold
+- **Power-state di-hold:** `shutdown`, `hibernate`, dan tuning BIOS/WoL lanjutan sengaja ditunda dulu; fokus v0.4.0 adalah mematangkan seluruh engine sebelum UI Tauri.
+- **`koyuki.term`:** hanya mengizinkan port `22` ke `127.0.0.1` (`ssh`, `ssh-proxy`, `ssh-stdio`).
+- **`koyuki.fs`:** `resolve_under_home()` wajib canonicalize dan cek `starts_with(home)`; `mkdir`/`rename` menolak `..`.
+- **`koyuki.app`:** URL dibatasi `http://` / `https://`; `launch` hanya dari allowlist `bridge-apps.json`.
+- **`koyuki.remote`:** `input combo` dibatasi allowlist, `key_type` dibatasi `<= 512` byte, `peek` dibatasi `1..=30` frame + delta-skip frame tidak berubah (`[0,0,0,0]`).
+- **`koyuki.clip`:** Auto-OTP hanya jalan untuk pesan pendek (`<= 200` char, `<= 3` baris) dan menghormati toggle `auto_otp` / `enable_clipboard` di `bridge.toml`.
