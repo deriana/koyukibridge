@@ -1,0 +1,114 @@
+//! Persistent `bridge.toml` configuration and runtime toggles.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BridgeSettings {
+    pub drop_dir: PathBuf,
+    pub backup_dir: PathBuf,
+    pub enable_clipboard: bool,
+    pub enable_clipboard_images: bool,
+    pub auto_otp: bool,
+    pub enable_notify: bool,
+    pub auto_backup_lan: bool,
+    pub auto_backup_peer: Option<String>,
+    pub theme_sync: bool,
+}
+
+impl Default for BridgeSettings {
+    fn default() -> Self {
+        Self {
+            drop_dir: crate::fs::default_drop_dir(),
+            backup_dir: crate::photo::default_backup_dir(),
+            enable_clipboard: true,
+            enable_clipboard_images: true,
+            auto_otp: true,
+            enable_notify: true,
+            auto_backup_lan: false,
+            auto_backup_peer: None,
+            theme_sync: true,
+        }
+    }
+}
+
+pub fn default_config_path() -> PathBuf {
+    koyuki_core::KoyukiPaths::detect()
+        .map(|p| p.root.join("bridge.toml"))
+        .unwrap_or_else(|_| PathBuf::from("bridge.toml"))
+}
+
+pub fn load_settings_from(path: &Path) -> BridgeSettings {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|txt| toml::from_str::<BridgeSettings>(&txt).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_settings() -> BridgeSettings {
+    load_settings_from(&default_config_path())
+}
+
+pub fn save_settings_to(path: &Path, settings: &BridgeSettings) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = toml::to_string_pretty(settings)?;
+    std::fs::write(path, body)
+        .with_context(|| format!("failed to write bridge config {}", path.display()))
+}
+
+pub fn apply_setting_kv(settings: &mut BridgeSettings, key: &str, value: &str) -> Result<()> {
+    let parse_bool = |v: &str| -> Result<bool> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" | "yes" => Ok(true),
+            "false" | "0" | "off" | "no" => Ok(false),
+            _ => Err(anyhow::anyhow!("invalid boolean '{v}' (expected true/false)")),
+        }
+    };
+    match key.trim() {
+        "drop_dir" => settings.drop_dir = PathBuf::from(value.trim()),
+        "backup_dir" => settings.backup_dir = PathBuf::from(value.trim()),
+        "enable_clipboard" => settings.enable_clipboard = parse_bool(value)?,
+        "enable_clipboard_images" => settings.enable_clipboard_images = parse_bool(value)?,
+        "auto_otp" => settings.auto_otp = parse_bool(value)?,
+        "enable_notify" => settings.enable_notify = parse_bool(value)?,
+        "auto_backup_lan" => settings.auto_backup_lan = parse_bool(value)?,
+        "auto_backup_peer" => {
+            let v = value.trim();
+            settings.auto_backup_peer = if v.is_empty() || v == "none" {
+                None
+            } else {
+                Some(v.to_string())
+            };
+        }
+        "theme_sync" => settings.theme_sync = parse_bool(value)?,
+        other => return Err(anyhow::anyhow!("unknown config key '{other}'")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_kv_toggle() {
+        let path = std::env::temp_dir().join(format!("koyukibridge-cfg-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut s = BridgeSettings::default();
+        apply_setting_kv(&mut s, "auto_otp", "false").unwrap();
+        apply_setting_kv(&mut s, "auto_backup_peer", "pc-win").unwrap();
+        assert!(!s.auto_otp);
+        assert_eq!(s.auto_backup_peer.as_deref(), Some("pc-win"));
+        assert!(apply_setting_kv(&mut s, "unknown_key", "1").is_err());
+
+        save_settings_to(&path, &s).unwrap();
+        let loaded = load_settings_from(&path);
+        assert!(!loaded.auto_otp);
+        assert_eq!(loaded.auto_backup_peer.as_deref(), Some("pc-win"));
+        let _ = std::fs::remove_file(&path);
+    }
+}
