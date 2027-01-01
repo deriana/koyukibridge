@@ -74,6 +74,7 @@ pub fn local_caps() -> BridgeCaps {
         "app_launch",
         "app_notify",
         "app_ring",
+        "ring_stop",
         "ssh_tunnel",
         "theme_sync",
     ];

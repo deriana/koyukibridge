@@ -13,6 +13,7 @@ use tracing::{info, warn};
 
 pub const CHANNEL_APP: &str = "koyuki.app";
 static APP_SEQ: AtomicU64 = AtomicU64::new(1);
+static RING_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn new_app_request_id() -> String {
     let ms = SystemTime::now()
@@ -35,6 +36,7 @@ pub enum AppCommand {
     Launch { alias: String },
     ListApps { request_id: String, reply_channel: String },
     Ring { #[serde(default = "default_ring_secs")] seconds: u32 },
+    RingStop,
 }
 
 fn default_ring_secs() -> u32 {
@@ -184,26 +186,100 @@ pub fn notify_local(title: &str, body: &str) {
     }
 }
 
-/// Play a short local alert sound to locate the device.
+/// Play a local alert sound to locate the device; can be stopped early via [`ring_stop_local`].
 pub fn ring_local(seconds: u32) {
-    let secs = seconds.clamp(1, 15);
+    if cfg!(test) {
+        return;
+    }
+    let secs = seconds.clamp(1, 60);
+    let ring_id = RING_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
     #[cfg(target_os = "windows")]
     {
-        let script = format!(
-            "for ($i=0; $i -lt {secs}; $i++) {{ [console]::Beep(880, 300); Start-Sleep -Milliseconds 700 }}"
-        );
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-            .spawn();
+        unsafe extern "system" {
+            fn Beep(dwFreq: u32, dwDuration: u32) -> i32;
+        }
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(secs as u64);
+            while std::time::Instant::now() < deadline && RING_GEN.load(Ordering::SeqCst) == ring_id
+            {
+                unsafe {
+                    Beep(880, 300);
+                }
+                for _ in 0..7 {
+                    if RING_GEN.load(Ordering::SeqCst) != ring_id {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
     }
+
     #[cfg(target_os = "linux")]
     {
         notify_local("Koyuki Ring", &format!("Ringing device ({secs}s)"));
-        let _ = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("for i in $(seq 1 {secs}); do printf '\\a'; sleep 1; done"))
-            .spawn();
+        std::thread::spawn(move || {
+            let sound = [
+                "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga",
+                "/usr/share/sounds/freedesktop/stereo/bell.oga",
+                "/usr/share/sounds/freedesktop/stereo/complete.oga",
+                "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga",
+            ]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists());
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(secs as u64);
+            while std::time::Instant::now() < deadline && RING_GEN.load(Ordering::SeqCst) == ring_id
+            {
+                let mut child = if let Some(path) = sound {
+                    std::process::Command::new("paplay")
+                        .arg(path)
+                        .spawn()
+                        .or_else(|_| std::process::Command::new("pw-play").arg(path).spawn())
+                        .or_else(|_| {
+                            std::process::Command::new("canberra-gtk-play")
+                                .args(["-i", "alarm-clock-elapsed"])
+                                .spawn()
+                        })
+                } else {
+                    std::process::Command::new("canberra-gtk-play")
+                        .args(["-i", "alarm-clock-elapsed"])
+                        .spawn()
+                };
+
+                match child.as_mut() {
+                    Ok(proc) => loop {
+                        if RING_GEN.load(Ordering::SeqCst) != ring_id {
+                            let _ = proc.kill();
+                            let _ = proc.wait();
+                            return;
+                        }
+                        if matches!(proc.try_wait(), Ok(Some(_)) | Err(_)) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    },
+                    Err(err) => {
+                        warn!("no audio player available for ring (tried paplay/pw-play/canberra-gtk-play): {err}");
+                        return;
+                    }
+                }
+
+                for _ in 0..4 {
+                    if RING_GEN.load(Ordering::SeqCst) != ring_id {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
     }
+}
+
+/// Stop an active local ring alert immediately.
+pub fn ring_stop_local() {
+    RING_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Handle an incoming `koyuki.app` command.
@@ -269,6 +345,10 @@ pub async fn handle_app_message(
         AppCommand::Ring { seconds } => {
             info!(from = %from_name, node_id = %from_node_id, seconds = seconds, "ringing device");
             ring_local(seconds);
+        }
+        AppCommand::RingStop => {
+            info!(from = %from_name, node_id = %from_node_id, "stopping device ring");
+            ring_stop_local();
         }
     }
     Ok(())

@@ -1,5 +1,5 @@
 // Pages about the selected peer itself: control, live stats and its apps.
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { IconName } from "../icons";
@@ -70,7 +70,15 @@ export function Control({ ctx }: { ctx: Ctx }) {
   const [url, setUrl] = useState("");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
+  const [ringing, setRinging] = useState(false);
+  const ringTimer = useRef<number | null>(null);
   const { name: peer, online, run } = ctx;
+
+  useEffect(() => {
+    return () => {
+      if (ringTimer.current !== null) window.clearTimeout(ringTimer.current);
+    };
+  }, []);
 
   const openUrl = async (e: FormEvent) => {
     e.preventDefault();
@@ -96,8 +104,29 @@ export function Control({ ctx }: { ctx: Ctx }) {
   const hasFeature = (feature: string) => features?.includes(feature) ?? false;
   const showLock = hasFeature("power_lock");
   const showRing = features === null || hasFeature("app_ring");
+  const canStopRing = hasFeature("ring_stop");
+  const ringSeconds = showLock ? 5 : 60;
   const showMedia = hasFeature("remote_media");
   const showApps = hasFeature("app_launch");
+
+  const startRing = async () => {
+    if (await run("ring_peer", { peer, seconds: ringSeconds }, `Ringing ${peer} for ${ringSeconds} seconds`)) {
+      if (canStopRing) {
+        setRinging(true);
+        if (ringTimer.current !== null) window.clearTimeout(ringTimer.current);
+        ringTimer.current = window.setTimeout(() => setRinging(false), ringSeconds * 1000);
+      }
+    }
+  };
+  const stopRing = async () => {
+    if (await run("ring_stop", { peer }, `Stopped ringing ${peer}`)) {
+      setRinging(false);
+      if (ringTimer.current !== null) {
+        window.clearTimeout(ringTimer.current);
+        ringTimer.current = null;
+      }
+    }
+  };
   return (
     <>
       <PageHead
@@ -184,14 +213,16 @@ export function Control({ ctx }: { ctx: Ctx }) {
                     Unlock screen
                   </Btn>
                 )}
-                {showRing && (
-                  <Btn
-                    icon="notifications_active"
-                    onClick={() => run("ring_peer", { peer, seconds: 3 }, `Ringing ${peer} for 3 seconds`)}
-                  >
-                    Ring device
-                  </Btn>
-                )}
+                {showRing &&
+                  (ringing ? (
+                    <Btn icon="stop" look="danger" onClick={stopRing}>
+                      Stop ringing
+                    </Btn>
+                  ) : (
+                    <Btn icon="notifications_active" onClick={startRing}>
+                      Ring device
+                    </Btn>
+                  ))}
               </div>
               {showMedia && (
                 <div className="section">

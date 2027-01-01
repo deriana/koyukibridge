@@ -300,6 +300,12 @@ pub async fn send_ring_checked(client: &IpcClient, peer: &str, seconds: u32) -> 
     send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
 }
 
+pub async fn send_ring_stop_checked(client: &IpcClient, peer: &str) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let command = AppCommand::RingStop;
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
+}
+
 pub async fn list_remote_apps_checked(client: &IpcClient, peer: &str) -> Result<Vec<String>> {
     let target = ensure_peer_online(client, peer).await?;
     request_app_list(client, &target.record.node_id).await
@@ -856,6 +862,67 @@ mod tests {
         assert_eq!(taken.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000);
 
         accepting.abort();
+        serving.abort();
+        phone.stop().await;
+        pc.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phone_caps_stats_and_ring_e2e() {
+        let (root, pc, phone) = pair("phone-ring").await;
+        let mut messages = phone.node.subscribe_messages();
+        let node = phone.node.clone();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen.clone();
+        let serving = tokio::spawn(async move {
+            while let Ok(msg) = messages.recv().await {
+                let req: serde_json::Value = serde_json::from_slice(&msg.payload).unwrap();
+                let kind = req["type"].as_str().unwrap().to_string();
+                seen_clone.lock().unwrap().push(kind.clone());
+                let (channel, body): (String, String) = match kind.as_str() {
+                    "caps_request" => (
+                        req["reply_channel"].as_str().unwrap().into(),
+                        r#"{"version":"0.3.0","os":"android","can_unlock":false,"features":["app_ring","ring_stop"]}"#.into(),
+                    ),
+                    "stats_request" => (
+                        req["reply_channel"].as_str().unwrap().into(),
+                        r#"{"os":"android","hostname":"Pixel 9","cpu_info":"Android 15","ram_used_mb":3000,"ram_total_mb":8000,"disk_free_gb":40,"disk_total_gb":128,"battery_percent":82,"gpu":null}"#.into(),
+                    ),
+                    "list_apps" => (
+                        req["reply_channel"].as_str().unwrap().into(),
+                        "[]".into(),
+                    ),
+                    "ring" | "ring_stop" => (
+                        req["ack_channel"].as_str().unwrap().into(),
+                        r#"{"error":null}"#.into(),
+                    ),
+                    other => panic!("unexpected phone request {other}"),
+                };
+                let mut stream =
+                    node.open_byte_stream(&msg.from_node_id, &channel, Vec::new()).await.unwrap();
+                stream.send.write_all(body.as_bytes()).await.unwrap();
+                stream.send.finish().unwrap();
+                while let Ok(Some(_)) = stream.recv.read(&mut [0; 64]).await {}
+            }
+        });
+
+        let peer = "phone-ring-sender";
+        let caps = request_caps_checked(&pc.client, peer).await.unwrap();
+        assert_eq!(caps.os, "android");
+        assert!(caps.features.contains(&"ring_stop".to_string()));
+        let stats = request_sys_stats_checked(&pc.client, peer).await.unwrap();
+        assert_eq!(stats.hostname, "Pixel 9");
+        assert_eq!(stats.battery_percent, Some(82));
+        assert!(list_remote_apps_checked(&pc.client, peer).await.unwrap().is_empty());
+
+        send_ring_checked(&pc.client, peer, 60).await.unwrap();
+        send_ring_stop_checked(&pc.client, peer).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["caps_request", "stats_request", "list_apps", "ring", "ring_stop"]
+        );
+
         serving.abort();
         phone.stop().await;
         pc.stop().await;

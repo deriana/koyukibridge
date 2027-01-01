@@ -16,7 +16,8 @@ use koyukibridge::{
     pull_remote_photo_checked, request_caps_checked, request_screenshot_checked,
     request_sys_stats_checked, run_standalone_daemon, send_input_checked, send_launch_checked,
     send_media_checked, send_notify_checked, send_open_url_checked, send_power_checked,
-    send_ring_checked, send_wol_checked, ssh_checked, ssh_proxy_checked, ssh_stdio_checked,
+    send_ring_checked, send_ring_stop_checked, send_wol_checked, ssh_checked, ssh_proxy_checked,
+    ssh_stdio_checked,
 };
 use std::path::PathBuf;
 use tracing::info;
@@ -172,11 +173,13 @@ enum Command {
     Apps { peer: String },
     /// Launch an allowlisted app alias on an online peer (`koyuki.app`).
     Launch { peer: String, alias: String },
-    /// Ring an online peer with a short alert sound (`koyuki.app`).
+    /// Ring an online peer with an alert sound (`koyuki.app`), or stop an active ring.
     Ring {
         peer: String,
-        #[arg(short, long, default_value_t = 3)]
+        #[arg(short, long, default_value_t = 60)]
         seconds: u32,
+        #[arg(long)]
+        stop: bool,
     },
     /// Send a desktop notification to an online peer (`koyuki.app`).
     Notify {
@@ -395,10 +398,19 @@ async fn main() -> Result<()> {
             info!("launched '{alias}' on {peer}");
             Ok(())
         }
-        Command::Ring { peer, seconds } => {
+        Command::Ring {
+            peer,
+            seconds,
+            stop,
+        } => {
             let client = build_ipc_client()?;
-            send_ring_checked(&client, &peer, seconds).await?;
-            info!("rang {peer} ({seconds}s)");
+            if stop {
+                send_ring_stop_checked(&client, &peer).await?;
+                info!("stopped ring on {peer}");
+            } else {
+                send_ring_checked(&client, &peer, seconds).await?;
+                info!("rang {peer} ({seconds}s)");
+            }
             Ok(())
         }
         Command::Notify { peer, title, body } => {

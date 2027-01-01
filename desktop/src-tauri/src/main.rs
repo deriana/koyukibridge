@@ -176,6 +176,14 @@ async fn ring_peer(peer: String, seconds: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn ring_stop(peer: String) -> Result<(), String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::send_ring_stop_checked(&client, &peer)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 async fn send_notify(peer: String, title: String, body: String) -> Result<(), String> {
     let client = build_ipc_client().map_err(err_str)?;
     koyukibridge::send_notify_checked(&client, &peer, &title, &body)
@@ -335,6 +343,7 @@ fn main() {
             list_apps,
             launch_app,
             ring_peer,
+            ring_stop,
             send_notify,
             list_photos,
             pull_photo,
