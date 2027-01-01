@@ -13,6 +13,7 @@ pub struct BridgeSettings {
     pub enable_clipboard_images: bool,
     pub auto_otp: bool,
     pub enable_notify: bool,
+    pub enable_remote_input: bool,
     pub auto_backup_lan: bool,
     pub auto_backup_peer: Option<String>,
     pub theme_sync: bool,
@@ -27,6 +28,7 @@ impl Default for BridgeSettings {
             enable_clipboard_images: true,
             auto_otp: true,
             enable_notify: true,
+            enable_remote_input: true,
             auto_backup_lan: false,
             auto_backup_peer: None,
             theme_sync: true,
@@ -75,6 +77,7 @@ pub fn apply_setting_kv(settings: &mut BridgeSettings, key: &str, value: &str) -
         "enable_clipboard_images" => settings.enable_clipboard_images = parse_bool(value)?,
         "auto_otp" => settings.auto_otp = parse_bool(value)?,
         "enable_notify" => settings.enable_notify = parse_bool(value)?,
+        "enable_remote_input" => settings.enable_remote_input = parse_bool(value)?,
         "auto_backup_lan" => settings.auto_backup_lan = parse_bool(value)?,
         "auto_backup_peer" => {
             let v = value.trim();

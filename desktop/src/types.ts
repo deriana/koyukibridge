@@ -84,6 +84,7 @@ export interface BridgeSettings {
   enable_clipboard_images: boolean;
   auto_otp: boolean;
   enable_notify: boolean;
+  enable_remote_input: boolean;
   auto_backup_lan: boolean;
   auto_backup_peer: string | null;
   theme_sync: boolean;

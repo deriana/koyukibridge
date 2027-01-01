@@ -29,8 +29,8 @@ use photo::{
     request_photo_pull, request_photo_thumb, run_photo_backup_watcher, send_photo_backup,
 };
 use remote::{
-    CHANNEL_REMOTE, InputAction, MediaAction, RemoteCommand, handle_remote_message,
-    request_screen_peek, request_screenshot,
+    CHANNEL_REMOTE, CHANNEL_REMOTE_INPUT, InputAction, MediaAction, RemoteCommand,
+    handle_remote_message, receive_remote_input_stream, request_screen_peek, request_screenshot,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -515,7 +515,7 @@ async fn run_session(
     });
 
     let photo_client = client.clone();
-    let mut photo_stop = stop_rx;
+    let mut photo_stop = stop_rx.clone();
     let photo_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -530,6 +530,31 @@ async fn run_session(
                         }
                         Err(err) => {
                             warn!("photo accept_stream ended: {err:#}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let input_client = client.clone();
+    let mut input_stop = stop_rx;
+    let input_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = input_stop.changed() => break,
+                res = input_client.accept_stream(CHANNEL_REMOTE_INPUT) => {
+                    match res {
+                        Ok((notice, ws)) => {
+                            tokio::spawn(async move {
+                                if let Err(err) = receive_remote_input_stream(notice, ws).await {
+                                    warn!("remote input stream ended with error: {err:#}");
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            warn!("remote input accept_stream ended: {err:#}");
                             break;
                         }
                     }
@@ -641,6 +666,7 @@ async fn run_session(
     let _ = stop_tx.send(true);
     fs_task.abort();
     photo_task.abort();
+    input_task.abort();
     Ok(())
 }
 
@@ -998,6 +1024,32 @@ mod tests {
         );
 
         serving.abort();
+        phone.stop().await;
+        pc.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phone_deck_input_stream_e2e() {
+        let (root, pc, phone) = pair("deck").await;
+        let stop = run_bridge(&pc, root.join("in")).await;
+
+        let mut stream = phone
+            .node
+            .open_byte_stream("deck-receiver", CHANNEL_REMOTE_INPUT, Vec::new())
+            .await
+            .unwrap();
+        // Send split chunks: move, unicode text, drag start, then close stream.
+        stream
+            .send
+            .write_all(b"{\"kind\":\"mouse_move\",\"dx\":10,\"dy\":-5}\n{\"kind\":\"key_type\",\"text\":\"a+b (50%)\"}\n{\"kind\":\"mouse_button\",\"button\":\"left\",\"down\":true}\n")
+            .await
+            .unwrap();
+        stream.send.finish().unwrap();
+        let mut buf = [0u8; 32];
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.recv.read(&mut buf)).await;
+
+        let _ = stop.send(true);
         phone.stop().await;
         pc.stop().await;
         let _ = std::fs::remove_dir_all(&root);

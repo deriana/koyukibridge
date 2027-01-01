@@ -338,6 +338,20 @@ async fn main() -> Result<()> {
                     InputAction::MouseMove { dx, dy }
                 }
                 "click" => InputAction::MouseClick { button: value },
+                "button" => {
+                    let (btn, state) = value
+                        .split_once(':')
+                        .ok_or_else(|| anyhow::anyhow!("expected button:down or button:up"))?;
+                    let down = match state {
+                        "down" => true,
+                        "up" => false,
+                        other => anyhow::bail!("expected down or up, got '{other}'"),
+                    };
+                    InputAction::MouseButton {
+                        button: btn.to_string(),
+                        down,
+                    }
+                }
                 "scroll" => InputAction::MouseScroll { dy: value.trim().parse()? },
                 "type" => InputAction::KeyType { text: value },
                 "combo" => InputAction::KeyCombo { keys: value },
