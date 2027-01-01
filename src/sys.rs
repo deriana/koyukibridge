@@ -82,6 +82,11 @@ pub fn local_caps() -> BridgeCaps {
     if can_unlock {
         features.push("unlock");
     }
+    if crate::config::load_settings().enable_screen_share
+        && crate::screen::is_capture_tool_available()
+    {
+        features.push("remote_screen");
+    }
     BridgeCaps {
         version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),

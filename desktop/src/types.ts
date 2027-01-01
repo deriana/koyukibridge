@@ -110,6 +110,7 @@ export interface BridgeSettings {
   auto_otp: boolean;
   enable_notify: boolean;
   enable_remote_input: boolean;
+  enable_screen_share: boolean;
   auto_backup_lan: boolean;
   auto_backup_peer: string | null;
   theme_sync: boolean;

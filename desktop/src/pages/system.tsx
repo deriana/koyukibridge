@@ -262,6 +262,7 @@ export function Settings({ ctx }: { ctx: Ctx }) {
               <Switch ctx={ctx} settings={settings} flag="theme_sync" label="Theme sync" text="Accept theme.json palettes from koyukishell" />
               <Switch ctx={ctx} settings={settings} flag="enable_notify" label="Desktop notifications" text="Alerts for codes, drops and messages from peers" />
               <Switch ctx={ctx} settings={settings} flag="enable_remote_input" label="Remote input (Deck)" text="Allow touchpad, keyboard and shortcuts from paired phones" />
+              <Switch ctx={ctx} settings={settings} flag="enable_screen_share" label="Share this screen to phone" text="Stream live H.264 video of the primary monitor to paired phones" />
             </div>
           </section>
 

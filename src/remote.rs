@@ -22,6 +22,7 @@ pub const CHANNEL_REMOTE_INPUT: &str = "koyuki.remote.input";
 const CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_INPUT_LINE_BYTES: usize = 2048;
 pub const MAX_MOVE_DELTA: i32 = 4000;
+pub const MAX_MOUSE_TO: i32 = 65535;
 pub const MAX_SCROLL_DELTA: i32 = 200;
 pub const MAX_KEY_TYPE_BYTES: usize = 512;
 
@@ -45,6 +46,7 @@ pub enum MediaAction {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InputAction {
     MouseMove { dx: i32, dy: i32 },
+    MouseTo { x: i32, y: i32 },
     MouseClick { button: String },
     MouseButton { button: String, down: bool },
     MouseScroll { dy: i32 },
@@ -316,6 +318,13 @@ pub fn validate_input_action(action: &InputAction) -> Result<()> {
                 ));
             }
         }
+        InputAction::MouseTo { x, y } => {
+            if !(0..=MAX_MOUSE_TO).contains(x) || !(0..=MAX_MOUSE_TO).contains(y) {
+                return Err(anyhow!(
+                    "mouse_to ({x}, {y}) out of range 0..={MAX_MOUSE_TO}"
+                ));
+            }
+        }
         InputAction::MouseClick { button } | InputAction::MouseButton { button, .. } => {
             validate_button(button)?;
         }
@@ -344,9 +353,9 @@ mod win_input {
     use anyhow::{Result, anyhow};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
+        KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
         VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
         VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU,
         VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS,
@@ -432,6 +441,11 @@ mod win_input {
 
     pub fn mouse_move(dx: i32, dy: i32) -> Result<()> {
         send_inputs(&[mouse_event(dx, dy, 0, MOUSEEVENTF_MOVE)])
+    }
+
+    pub fn mouse_to(x: i32, y: i32) -> Result<()> {
+        // Without MOUSEEVENTF_VIRTUALDESK, 0..=65535 maps strictly to the primary monitor.
+        send_inputs(&[mouse_event(x, y, 0, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE)])
     }
 
     pub fn mouse_button(button: &str, down: bool) -> Result<()> {
@@ -578,6 +592,26 @@ mod linux_input {
         run_tool("ydotool", &["mousemove", "--", &x, &y], "is ydotoold running?")
     }
 
+    pub fn mouse_to(x: i32, y: i32) -> Result<()> {
+        let out = Command::new("hyprctl")
+            .args(["monitors", "-j"])
+            .output()
+            .context("failed to run `hyprctl monitors -j` (Hyprland required for mouse_to)")?;
+        if !out.status.success() {
+            return Err(anyhow!("`hyprctl monitors -j` failed ({})", out.status));
+        }
+        let monitors: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .context("could not parse `hyprctl monitors -j` JSON")?;
+        let (px, py) = super::map_hyprland_monitor_coords(&monitors, x, y)?;
+        let sx = px.to_string();
+        let sy = py.to_string();
+        run_tool(
+            "hyprctl",
+            &["dispatch", "movecursor", &sx, &sy],
+            "is Hyprland running?",
+        )
+    }
+
     pub fn mouse_click(button: &str) -> Result<()> {
         let code = format!("0x{:02X}", 0xC0 | ydotool_btn_bits(button)?);
         run_tool("ydotool", &["click", &code], "is ydotoold running?")
@@ -708,6 +742,7 @@ pub fn execute_input_action(action: &InputAction) -> Result<()> {
     {
         match action {
             InputAction::MouseMove { dx, dy } => win_input::mouse_move(*dx, *dy),
+            InputAction::MouseTo { x, y } => win_input::mouse_to(*x, *y),
             InputAction::MouseClick { button } => win_input::mouse_click(button),
             InputAction::MouseButton { button, down } => win_input::mouse_button(button, *down),
             InputAction::MouseScroll { dy } => win_input::mouse_scroll(*dy),
@@ -723,6 +758,7 @@ pub fn execute_input_action(action: &InputAction) -> Result<()> {
     {
         match action {
             InputAction::MouseMove { dx, dy } => linux_input::mouse_move(*dx, *dy),
+            InputAction::MouseTo { x, y } => linux_input::mouse_to(*x, *y),
             InputAction::MouseClick { button } => linux_input::mouse_click(button),
             InputAction::MouseButton { button, down } => linux_input::mouse_button(button, *down),
             InputAction::MouseScroll { dy } => linux_input::mouse_scroll(*dy),
@@ -1118,6 +1154,35 @@ pub async fn request_screenshot(client: &IpcClient, peer: &str, out_path: &Path)
     Ok(total)
 }
 
+/// Map normalized `0..=65535` coordinates onto the focused (or first) Hyprland monitor's logical pixels.
+pub fn map_hyprland_monitor_coords(
+    monitors_json: &serde_json::Value,
+    x: i32,
+    y: i32,
+) -> Result<(i32, i32)> {
+    let list = monitors_json
+        .as_array()
+        .ok_or_else(|| anyhow!("expected JSON array from `hyprctl monitors -j`"))?;
+    let mon = list
+        .iter()
+        .find(|m| m["focused"].as_bool() == Some(true))
+        .or_else(|| list.first())
+        .ok_or_else(|| anyhow!("no monitors reported by `hyprctl monitors -j`"))?;
+    let origin_x = mon["x"].as_f64().unwrap_or(0.0);
+    let origin_y = mon["y"].as_f64().unwrap_or(0.0);
+    let width = mon["width"].as_f64().unwrap_or(0.0);
+    let height = mon["height"].as_f64().unwrap_or(0.0);
+    let scale = mon["scale"].as_f64().unwrap_or(1.0).max(0.1);
+    if width <= 0.0 || height <= 0.0 {
+        return Err(anyhow!("monitor has invalid dimensions"));
+    }
+    let logical_w = width / scale;
+    let logical_h = height / scale;
+    let px = (origin_x + (x as f64 / MAX_MOUSE_TO as f64) * logical_w).round() as i32;
+    let py = (origin_y + (y as f64 / MAX_MOUSE_TO as f64) * logical_h).round() as i32;
+    Ok((px, py))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,5 +1276,22 @@ mod tests {
         assert!(bad_json.feed(b"not-json\n").is_err());
         let mut too_long = InputStreamSession::new();
         assert!(too_long.feed(&vec![b'a'; MAX_INPUT_LINE_BYTES + 10]).is_err());
+    }
+
+    #[test]
+    fn mouse_to_validates_bounds_and_maps_hyprland_scale() {
+        assert!(validate_input_action(&InputAction::MouseTo { x: 0, y: 0 }).is_ok());
+        assert!(validate_input_action(&InputAction::MouseTo { x: 65535, y: 65535 }).is_ok());
+        assert!(validate_input_action(&InputAction::MouseTo { x: -1, y: 100 }).is_err());
+        assert!(validate_input_action(&InputAction::MouseTo { x: 100, y: 65536 }).is_err());
+
+        let monitors = serde_json::json!([
+            {"id": 0, "x": 0, "y": 0, "width": 2560, "height": 1440, "scale": 1.25, "focused": true}
+        ]);
+        // Logical size is 2048 x 1152.
+        assert_eq!(map_hyprland_monitor_coords(&monitors, 0, 0).unwrap(), (0, 0));
+        assert_eq!(map_hyprland_monitor_coords(&monitors, 65535, 65535).unwrap(), (2048, 1152));
+        let mid = map_hyprland_monitor_coords(&monitors, 32768, 32768).unwrap();
+        assert!((mid.0 - 1024).abs() <= 1 && (mid.1 - 576).abs() <= 1);
     }
 }

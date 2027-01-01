@@ -9,6 +9,7 @@ pub mod notif;
 pub mod photo;
 pub mod remote;
 pub mod rules;
+pub mod screen;
 pub mod sys;
 pub mod theme;
 pub mod term;
@@ -36,6 +37,7 @@ use remote::{
     CHANNEL_REMOTE, CHANNEL_REMOTE_INPUT, InputAction, MediaAction, RemoteCommand,
     handle_remote_message, receive_remote_input_stream, request_screen_peek, request_screenshot,
 };
+use screen::{CHANNEL_REMOTE_SCREEN, receive_remote_screen_stream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use sys::{
@@ -607,7 +609,7 @@ async fn run_session(
     });
 
     let input_client = client.clone();
-    let mut input_stop = stop_rx;
+    let mut input_stop = stop_rx.clone();
     let input_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -623,6 +625,31 @@ async fn run_session(
                         }
                         Err(err) => {
                             warn!("remote input accept_stream ended: {err:#}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let screen_client = client.clone();
+    let mut screen_stop = stop_rx;
+    let screen_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = screen_stop.changed() => break,
+                res = screen_client.accept_stream(CHANNEL_REMOTE_SCREEN) => {
+                    match res {
+                        Ok((notice, ws)) => {
+                            tokio::spawn(async move {
+                                if let Err(err) = receive_remote_screen_stream(notice, ws).await {
+                                    warn!("remote screen stream ended: {err:#}");
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            warn!("remote screen accept_stream ended: {err:#}");
                             break;
                         }
                     }
@@ -740,6 +767,7 @@ async fn run_session(
     fs_task.abort();
     photo_task.abort();
     input_task.abort();
+    screen_task.abort();
     Ok(())
 }
 
@@ -1217,6 +1245,84 @@ mod tests {
 
         serving.abort();
         let _ = stop.send(true);
+        phone.stop().await;
+        pc.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phone_screen_share_fake_source_e2e() {
+        let (root, pc, phone) = pair("screen").await;
+        let accept_client = pc.client.clone();
+        let server_task = tokio::spawn(async move {
+            let (_notice, mut ws) = accept_client
+                .accept_stream(CHANNEL_REMOTE_SCREEN)
+                .await
+                .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let producer = tokio::spawn(async move {
+                // Fake Annex B keyframe (AUD + IDR) followed by a delta frame (AUD + non-IDR).
+                let key = vec![0, 0, 0, 1, 0x09, 0x10, 0, 0, 0, 1, 0x65, 0x11, 0x22];
+                let delta = vec![0, 0, 0, 1, 0x09, 0x30, 0, 0, 0, 1, 0x41, 0x33];
+                tx.send(key).await.unwrap();
+                tx.send(delta).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            });
+            let mut seq = 0u32;
+            let outcome = screen::stream_h264_frames(
+                &mut ws,
+                1280,
+                720,
+                30,
+                &mut seq,
+                true,
+                false,
+                rx,
+                cancel_rx,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, screen::StreamEnd::CaptureEnded);
+            let _ = producer.await;
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let mut stream = phone
+            .node
+            .open_byte_stream(
+                "screen-receiver",
+                CHANNEL_REMOTE_SCREEN,
+                br#"{"quality":"high"}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(Some(n)) = stream.recv.read(&mut buf).await {
+            all.extend_from_slice(&buf[..n]);
+            if all.len() >= 60 {
+                let _ = stream.send.write_all(b"{\"seen\":2}\n").await;
+            }
+        }
+        let nl = all.iter().position(|&b| b == b'\n').unwrap();
+        assert_eq!(&all[..nl], br#"ok {"width":1280,"height":720}"#);
+        let body = &all[nl + 1..];
+        // Frame 1: keyframe (len 13, flags 1, seq 1)
+        let len1 = u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+        assert_eq!(len1, 13);
+        assert_eq!(body[4], 1);
+        assert_eq!(u32::from_be_bytes(body[5..9].try_into().unwrap()), 1);
+        // Frame 2: delta (len 12, flags 0, seq 2)
+        let f2 = &body[9 + len1..];
+        let len2 = u32::from_be_bytes(f2[0..4].try_into().unwrap()) as usize;
+        assert_eq!(len2, 12);
+        assert_eq!(f2[4], 0);
+        assert_eq!(u32::from_be_bytes(f2[5..9].try_into().unwrap()), 2);
+
+        server_task.await.unwrap();
         phone.stop().await;
         pc.stop().await;
         let _ = std::fs::remove_dir_all(&root);
