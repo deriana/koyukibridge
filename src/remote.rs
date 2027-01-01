@@ -6,6 +6,8 @@ use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt, StreamExt};
 use koyuki_ipc::IpcClient;
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,11 +27,22 @@ fn default_remote_channel() -> String {
 #[serde(rename_all = "snake_case")]
 pub enum MediaAction {
     PlayPause,
+    Stop,
     Next,
     Prev,
     VolUp,
     VolDown,
     Mute,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputAction {
+    MouseMove { dx: i32, dy: i32 },
+    MouseClick { button: String },
+    MouseScroll { dy: i32 },
+    KeyType { text: String },
+    KeyCombo { keys: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,6 +63,9 @@ pub enum RemoteCommand {
     },
     Media {
         action: MediaAction,
+    },
+    Input {
+        action: InputAction,
     },
 }
 
@@ -144,6 +160,7 @@ pub fn execute_media_action(action: MediaAction) -> Result<()> {
     {
         let key_code: u8 = match action {
             MediaAction::PlayPause => 179,
+            MediaAction::Stop => 178,
             MediaAction::Next => 176,
             MediaAction::Prev => 177,
             MediaAction::VolUp => 175,
@@ -164,6 +181,7 @@ pub fn execute_media_action(action: MediaAction) -> Result<()> {
     {
         let (cmd, args): (&str, &[&str]) = match action {
             MediaAction::PlayPause => ("playerctl", &["play-pause"]),
+            MediaAction::Stop => ("playerctl", &["stop"]),
             MediaAction::Next => ("playerctl", &["next"]),
             MediaAction::Prev => ("playerctl", &["previous"]),
             MediaAction::VolUp => ("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"]),
@@ -184,7 +202,108 @@ pub fn execute_media_action(action: MediaAction) -> Result<()> {
     Err(anyhow!("media action {action:?} unsupported on this OS"))
 }
 
-/// Handle an incoming `koyuki.remote` control message (serves `screenshot_request` and `media`).
+/// Execute a bounded virtual touchpad / keyboard action using OS tools.
+pub fn execute_input_action(action: &InputAction) -> Result<()> {
+    match action {
+        InputAction::KeyType { text } if text.len() > 512 => {
+            return Err(anyhow!("key_type text exceeds 512 bytes"));
+        }
+        InputAction::KeyCombo { keys } => {
+            let allowed = ["ctrl+c", "ctrl+v", "alt+tab", "super", "enter", "escape", "space"];
+            if !allowed.contains(&keys.to_ascii_lowercase().as_str()) {
+                return Err(anyhow!("key combo '{keys}' not in allowlist"));
+            }
+        }
+        _ => {}
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match action {
+            InputAction::MouseMove { dx, dy } => {
+                let _ = std::process::Command::new("ydotool")
+                    .args(["mousemove", "--", &dx.to_string(), &dy.to_string()])
+                    .status()
+                    .or_else(|_| {
+                        std::process::Command::new("xdotool")
+                            .args(["mousemove_relative", "--", &dx.to_string(), &dy.to_string()])
+                            .status()
+                    })?;
+            }
+            InputAction::MouseClick { button } => {
+                let btn = match button.as_str() {
+                    "right" => "3",
+                    "middle" => "2",
+                    _ => "1",
+                };
+                let _ = std::process::Command::new("xdotool")
+                    .args(["click", btn])
+                    .status()?;
+            }
+            InputAction::MouseScroll { dy } => {
+                let btn = if *dy >= 0 { "4" } else { "5" };
+                let _ = std::process::Command::new("xdotool")
+                    .args(["click", btn])
+                    .status()?;
+            }
+            InputAction::KeyType { text } => {
+                let _ = std::process::Command::new("wtype")
+                    .arg(text)
+                    .status()
+                    .or_else(|_| std::process::Command::new("xdotool").args(["type", "--", text]).status())?;
+            }
+            InputAction::KeyCombo { keys } => {
+                let _ = std::process::Command::new("xdotool")
+                    .args(["key", keys])
+                    .status()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = match action {
+            InputAction::MouseMove { dx, dy } => format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 $p=[System.Windows.Forms.Cursor]::Position; \
+                 [System.Windows.Forms.Cursor]::Position=New-Object System.Drawing.Point(($p.X+{dx}),($p.Y+{dy}))"
+            ),
+            InputAction::KeyType { text } => {
+                let esc = text.replace('\'', "''");
+                format!("(New-Object -ComObject WScript.Shell).SendKeys('{esc}')")
+            }
+            InputAction::KeyCombo { keys } => {
+                let sk = match keys.to_ascii_lowercase().as_str() {
+                    "ctrl+c" => "^c",
+                    "ctrl+v" => "^v",
+                    "alt+tab" => "%{TAB}",
+                    "super" => "^{ESC}",
+                    "enter" => "{ENTER}",
+                    "escape" => "{ESC}",
+                    "space" => " ",
+                    _ => "",
+                };
+                format!("(New-Object -ComObject WScript.Shell).SendKeys('{sk}')")
+            }
+            _ => {
+                return Err(anyhow!("mouse click/scroll via PowerShell not implemented on Windows"));
+            }
+        };
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+            .status()?;
+        if !status.success() {
+            return Err(anyhow!("input command exited with {status}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    Err(anyhow!("input action unsupported on this OS"))
+}
+
+/// Handle an incoming `koyuki.remote` control message.
 pub async fn handle_remote_message(
     client: &IpcClient,
     from_node_id: &str,
@@ -235,6 +354,15 @@ pub async fn handle_remote_message(
             );
             tokio::task::spawn_blocking(move || execute_media_action(action)).await??;
         }
+        RemoteCommand::Input { action } => {
+            info!(
+                from = %from_name,
+                node_id = %from_node_id,
+                action = ?action,
+                "executing remote input action"
+            );
+            tokio::task::spawn_blocking(move || execute_input_action(&action)).await??;
+        }
         RemoteCommand::PeekRequest {
             request_id,
             reply_channel,
@@ -249,15 +377,25 @@ pub async fn handle_remote_message(
                 request_id = %request_id,
                 frames = count,
                 interval_ms = wait.as_millis() as u64,
-                "starting live screen peek"
+                "starting live screen peek (delta-skip enabled)"
             );
             let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
+            let mut last_hash: Option<u64> = None;
             for _ in 0..count {
                 let png = tokio::task::spawn_blocking(capture_screen_png).await??;
-                let len = (png.len() as u32).to_be_bytes();
-                let mut frame = Vec::with_capacity(4 + png.len());
-                frame.extend_from_slice(&len);
-                frame.extend_from_slice(&png);
+                let mut h = DefaultHasher::new();
+                png.hash(&mut h);
+                let hash = h.finish();
+                let frame = if last_hash == Some(hash) {
+                    // Unchanged frame: send 4-byte zero-length heartbeat instead of full PNG.
+                    0u32.to_be_bytes().to_vec()
+                } else {
+                    last_hash = Some(hash);
+                    let mut buf = Vec::with_capacity(4 + png.len());
+                    buf.extend_from_slice(&(png.len() as u32).to_be_bytes());
+                    buf.extend_from_slice(&png);
+                    buf
+                };
                 if ws.send(WsMessage::Binary(frame.into())).await.is_err() {
                     break;
                 }
@@ -306,6 +444,12 @@ pub async fn request_screen_peek(
                 pending.extend_from_slice(&b);
                 while pending.len() >= 4 {
                     let len = u32::from_be_bytes([pending[0], pending[1], pending[2], pending[3]]) as usize;
+                    if len == 0 {
+                        pending.drain(..4);
+                        received += 1;
+                        info!(request_id = %request_id, frame = received, "peek frame unchanged (skipped)");
+                        continue;
+                    }
                     if pending.len() < 4 + len {
                         break;
                     }
