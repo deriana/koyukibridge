@@ -1,6 +1,6 @@
 # Handoff: Ring HP, Notifikasi, Deck, Panggilan
 
-Ditulis 2 Januari 2027. **Semua fitur di dokumen ini belum dikerjakan.** Isinya rencana untuk tiga repo:
+Ditulis 2 Januari 2027. Kodenya sudah ditulis, tinggal diuji di device. Dokumen ini mencakup tiga repo:
 
 | Repo | Peran |
 | :--- | :--- |
@@ -40,9 +40,7 @@ Setiap fitur baru selesai kalau sudah dicoba di **ketiga device**. Kode Linux ti
 
 ## Kondisi sekarang
 
-- Photos dan tampilan lima tab di `koyukimobile` sudah ditulis, tapi **belum pernah di-compile**. Build pertama lewat GitHub Actions harus lolos dulu sebelum menambah fitur.
-- Belum di-push: 2 commit di `koyukimobile`, 1 commit di `koyuki` (`278570b`, perbaikan pelepasan channel).
-- Perubahan di `koyukibridge` belum di-commit dan bercampur dengan perubahan lain milik pemilik repo. Jangan di-revert.
+- Fitur 0-4 sudah ditulis di `koyukibridge` dan `koyukimobile`. **Belum dicoba di HP asli dan di laptop**, jadi daftar "Selesai kalau" di tiap fitur masih perlu diuji.
 - PC dan laptop harus memakai bridge yang baru. Kalau bridge jalan di dalam `koyukid` (`--features bridge`), `koyukid` yang harus di-build ulang.
 
 ### Yang sudah bisa dipakai ulang
