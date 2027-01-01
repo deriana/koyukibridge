@@ -275,7 +275,11 @@ async fn main() -> Result<()> {
         Command::BackupPhoto { peer, file } => {
             let client = build_ipc_client()?;
             let sent = backup_photo_checked(&client, &peer, &file).await?;
-            info!("backed up {} ({sent} bytes) to {peer}", file.display());
+            if sent == 0 {
+                info!("skipped {} (already backed up on {peer})", file.display());
+            } else {
+                info!("backed up {} ({sent} bytes) to {peer}", file.display());
+            }
             Ok(())
         }
         Command::Ssh { peer, user } => {

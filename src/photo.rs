@@ -100,11 +100,13 @@ pub async fn receive_photo_backup(
         && let Ok(existing) = fs::metadata(&dest).await
         && existing.len() == meta.size
     {
+        let _ = ws.send(WsMessage::Text("skip".into())).await;
         let _ = ws.close(None).await;
         info!(file = %safe_name, "photo backup skipped (already exists with same size)");
         return Ok(None);
     }
 
+    let _ = ws.send(WsMessage::Text("ok".into())).await;
     let part = backup_dir.join(format!("{safe_name}.part"));
     let mut file = File::create(&part).await?;
     let mut total = 0u64;
@@ -158,6 +160,14 @@ pub async fn send_photo_backup(
         size,
     })?;
     let mut ws = client.open_stream(peer_node_id, CHANNEL_PHOTO, &meta).await?;
+    if let Ok(Some(Ok(WsMessage::Text(ack)))) =
+        tokio::time::timeout(Duration::from_secs(5), ws.next()).await
+        && ack.as_str() == "skip"
+    {
+        let _ = ws.close(None).await;
+        info!(file = %sanitize_filename(name), "photo backup skipped (already exists on peer)");
+        return Ok(0);
+    }
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut sent = 0u64;
     loop {
