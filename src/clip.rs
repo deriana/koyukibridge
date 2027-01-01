@@ -75,6 +75,8 @@ pub struct ClipHistoryEntry {
     pub ts_ms: u64,
     pub source: String,
     pub is_otp: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl ClipPacket {
@@ -136,8 +138,57 @@ pub fn load_history(limit: usize) -> Vec<ClipHistoryEntry> {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
+    items.sort_by_key(|e| (!e.pinned, std::cmp::Reverse(e.ts_ms)));
     items.truncate(limit.min(MAX_HISTORY_ITEMS));
     items
+}
+
+pub fn save_history_at(path: &Path, items: &[ClipHistoryEntry]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_vec(items)?)?;
+    Ok(())
+}
+
+pub fn pin_history_item_at(path: &Path, index: usize, pinned: bool) -> Result<()> {
+    let mut items: Vec<ClipHistoryEntry> = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let len = items.len();
+    let entry = items
+        .get_mut(index)
+        .ok_or_else(|| anyhow!("history index {index} out of range (len={len})"))?;
+    entry.pinned = pinned;
+    save_history_at(path, &items)
+}
+
+pub fn delete_history_item_at(path: &Path, index: usize) -> Result<()> {
+    let mut items: Vec<ClipHistoryEntry> = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if index >= items.len() {
+        return Err(anyhow!("history index {index} out of range (len={})", items.len()));
+    }
+    items.remove(index);
+    save_history_at(path, &items)
+}
+
+pub fn clear_history_at(path: &Path, keep_pinned: bool) -> Result<usize> {
+    let items: Vec<ClipHistoryEntry> = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let before = items.len();
+    let kept: Vec<_> = if keep_pinned {
+        items.into_iter().filter(|e| e.pinned).collect()
+    } else {
+        Vec::new()
+    };
+    save_history_at(path, &kept)?;
+    Ok(before.saturating_sub(kept.len()))
 }
 
 pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
@@ -352,29 +403,42 @@ pub fn apply_incoming_clip(
         return Ok(());
     }
 
-    let target = packet.clipboard_text();
+    let settings = crate::config::load_settings();
+    if !settings.enable_clipboard {
+        return Ok(());
+    }
+    let effective_target = if settings.auto_otp {
+        packet.clipboard_text()
+    } else {
+        match packet {
+            ClipPacket::Clip { text, .. } => text.as_str(),
+            other => other.clipboard_text(),
+        }
+    };
     if let Ok(mut g) = guard.lock() {
-        g.record_remote(target, Instant::now());
+        g.record_remote(effective_target, Instant::now());
     }
     let mut clipboard = Clipboard::new()?;
-    clipboard.set_text(target.to_string())?;
-    let is_otp = packet.detected_otp().is_some();
+    clipboard.set_text(effective_target.to_string())?;
+    let is_otp = settings.auto_otp && packet.detected_otp().is_some();
     record_history_at(
         &default_history_path(),
         ClipHistoryEntry {
-            text: target.to_string(),
+            text: effective_target.to_string(),
             ts_ms: now_ms(),
             source: from_name.to_string(),
             is_otp,
+            pinned: false,
         },
     );
-    if let Some(otp) = packet.detected_otp() {
+    if is_otp && let Some(otp) = packet.detected_otp() {
         info!(
             from = %from_name,
             node_id = %from_node_id,
             otp = %otp,
             "Auto-OTP received — copied code to clipboard"
         );
+        crate::rules::fire_rules(crate::rules::RuleTrigger::OtpReceived);
         crate::app::notify_local(
             &format!("Koyuki OTP ({from_name})"),
             &format!("Kode {otp} sudah disalin ke clipboard"),
@@ -383,14 +447,14 @@ pub fn apply_incoming_clip(
         info!(
             from = %from_name,
             node_id = %from_node_id,
-            bytes = target.len(),
+            bytes = effective_target.len(),
             "clipboard synced from peer"
         );
     }
     Ok(())
 }
 
-/// Poll the local clipboard every 500ms and broadcast changes to online trusted peers.
+/// Poll the local clipboard every 500ms (text + PNG image) and broadcast changes to online peers.
 pub async fn run_clipboard_watcher(
     client: IpcClient,
     self_name: String,
@@ -405,11 +469,17 @@ pub async fn run_clipboard_watcher(
         g.record_remote(&text, Instant::now());
     }
 
+    let mut last_img_hash: Option<u64> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = tick.tick() => {
+                let settings = crate::config::load_settings();
+                if !settings.enable_clipboard {
+                    continue;
+                }
+
                 let text = tokio::task::spawn_blocking(|| {
                     Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok())
                 })
@@ -417,53 +487,93 @@ pub async fn run_clipboard_watcher(
                 .ok()
                 .flatten();
 
-                let Some(text) = text else { continue };
-                let send = guard
-                    .lock()
-                    .map(|mut g| g.should_broadcast(&text, Instant::now()))
-                    .unwrap_or(false);
-                if !send {
+                if let Some(text) = text {
+                    let send = guard
+                        .lock()
+                        .map(|mut g| g.should_broadcast(&text, Instant::now()))
+                        .unwrap_or(false);
+                    if send {
+                        let otp = if settings.auto_otp { extract_otp(&text) } else { None };
+                        let is_otp = otp.is_some();
+                        let pkt = ClipPacket::Clip {
+                            otp,
+                            text: text.clone(),
+                            ts_ms: now_ms(),
+                            source: Some(self_name.clone()),
+                        };
+                        record_history_at(
+                            &default_history_path(),
+                            ClipHistoryEntry {
+                                text,
+                                ts_ms: now_ms(),
+                                source: self_name.clone(),
+                                is_otp,
+                                pinned: false,
+                            },
+                        );
+                        if let Ok(payload) = serde_json::to_vec(&pkt) {
+                            broadcast_clip(&client, payload).await;
+                        }
+                    }
                     continue;
                 }
 
-                let pkt = ClipPacket::Clip {
-                    otp: extract_otp(&text),
-                    text: text.clone(),
-                    ts_ms: now_ms(),
-                    source: Some(self_name.clone()),
-                };
-                record_history_at(
-                    &default_history_path(),
-                    ClipHistoryEntry {
-                        text,
-                        ts_ms: now_ms(),
-                        source: self_name.clone(),
-                        is_otp: pkt.detected_otp().is_some(),
-                    },
-                );
-                let Ok(payload) = serde_json::to_vec(&pkt) else { continue };
-                match online_peers(&client).await {
-                    Ok(peers) if peers.is_empty() => {
-                        warn!("clipboard changed locally, but no trusted peers are online — skipped sync");
-                    }
-                    Ok(peers) => {
-                        for peer in peers {
-                            if let Err(err) = client
-                                .send_message(&peer.record.node_id, CHANNEL_CLIP, payload.clone())
-                                .await
-                            {
-                                warn!(
-                                    peer = %peer.record.name,
-                                    node_id = %peer.record.node_id,
-                                    "clip send failed: {err:#}"
-                                );
+                if settings.enable_clipboard_images {
+                    let img = tokio::task::spawn_blocking(|| {
+                        Clipboard::new().ok().and_then(|mut cb| cb.get_image().ok())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(img) = img {
+                        let mut hasher = DefaultHasher::new();
+                        img.width.hash(&mut hasher);
+                        img.height.hash(&mut hasher);
+                        img.bytes.hash(&mut hasher);
+                        let h = hasher.finish();
+                        if last_img_hash == Some(h) {
+                            continue;
+                        }
+                        last_img_hash = Some(h);
+                        if let Ok(png) = encode_rgba_to_png(&img.bytes, img.width as u32, img.height as u32) {
+                            let pkt = ClipPacket::Image {
+                                png_b64: STANDARD.encode(&png),
+                                width: img.width as u32,
+                                height: img.height as u32,
+                                ts_ms: now_ms(),
+                                source: Some(self_name.clone()),
+                            };
+                            if let Ok(payload) = serde_json::to_vec(&pkt) {
+                                broadcast_clip(&client, payload).await;
                             }
                         }
                     }
-                    Err(err) => debug!("clip watcher could not list peers: {err:#}"),
                 }
             }
         }
+    }
+}
+
+async fn broadcast_clip(client: &IpcClient, payload: Vec<u8>) {
+    match online_peers(client).await {
+        Ok(peers) if peers.is_empty() => {
+            warn!("clipboard changed locally, but no trusted peers are online — skipped sync");
+        }
+        Ok(peers) => {
+            for peer in peers {
+                if let Err(err) = client
+                    .send_message(&peer.record.node_id, CHANNEL_CLIP, payload.clone())
+                    .await
+                {
+                    warn!(
+                        peer = %peer.record.name,
+                        node_id = %peer.record.node_id,
+                        "clip send failed: {err:#}"
+                    );
+                }
+            }
+        }
+        Err(err) => debug!("clip watcher could not list peers: {err:#}"),
     }
 }
 
@@ -546,12 +656,18 @@ mod tests {
             ts_ms: 1,
             source: "pc-win".into(),
             is_otp: false,
+            pinned: false,
         };
         record_history_at(&path, entry.clone());
         record_history_at(&path, entry);
+        pin_history_item_at(&path, 0, true).unwrap();
         let saved: Vec<ClipHistoryEntry> =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.len(), 1);
+        assert!(saved[0].pinned);
+        assert_eq!(clear_history_at(&path, true).unwrap(), 0);
+        delete_history_item_at(&path, 0).unwrap();
+        assert!(std::fs::read(&path).unwrap() == b"[]");
         let _ = std::fs::remove_file(&path);
     }
 }
