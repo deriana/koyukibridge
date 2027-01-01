@@ -8,6 +8,8 @@ use koyuki_ipc::client::IpcWsStream;
 use koyuki_ipc::{IpcClient, StreamOpenNotice};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -15,6 +17,43 @@ use tracing::info;
 
 pub const CHANNEL_FS: &str = "koyuki.fs";
 const CHUNK_SIZE: usize = 64 * 1024;
+static FS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn new_fs_request_id() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!(
+        "fs-{}-{ms}-{}",
+        std::process::id(),
+        FS_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FsCommand {
+    List {
+        request_id: String,
+        reply_channel: String,
+        #[serde(default)]
+        path: Option<String>,
+    },
+    Pull {
+        request_id: String,
+        reply_channel: String,
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FsEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_unix: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DropMeta {
@@ -191,6 +230,215 @@ pub async fn send_drop_file(client: &IpcClient, peer: &str, file_path: &Path) ->
     Ok(sent)
 }
 
+/// Resolve a path strictly inside the user's home directory (blocks traversal outside home).
+pub fn resolve_under_home(home: &Path, requested: Option<&str>) -> Result<PathBuf> {
+    let canon_home = std::fs::canonicalize(home)
+        .with_context(|| format!("failed to canonicalize home {}", home.display()))?;
+    let raw = match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        None => return Ok(canon_home),
+        Some(p) => PathBuf::from(p),
+    };
+    let candidate = if raw.is_absolute() {
+        raw
+    } else {
+        canon_home.join(raw)
+    };
+    let canon = std::fs::canonicalize(&candidate)
+        .with_context(|| format!("path not found: {}", candidate.display()))?;
+    if !canon.starts_with(&canon_home) {
+        return Err(anyhow!(
+            "access denied: '{}' is outside home directory",
+            canon.display()
+        ));
+    }
+    Ok(canon)
+}
+
+fn user_home_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Handle an incoming `koyuki.fs` control message (`list` or `pull`).
+pub async fn handle_fs_message(
+    client: &IpcClient,
+    from_node_id: &str,
+    from_name: &str,
+    raw: &[u8],
+) -> Result<()> {
+    let cmd: FsCommand = serde_json::from_slice(raw)?;
+    let home = user_home_dir();
+    match cmd {
+        FsCommand::List {
+            request_id,
+            reply_channel,
+            path,
+        } => {
+            let dir = resolve_under_home(&home, path.as_deref())?;
+            let mut entries = Vec::new();
+            let mut rd = fs::read_dir(&dir).await?;
+            while let Some(item) = rd.next_entry().await? {
+                let meta = item.metadata().await?;
+                let modified_unix = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                entries.push(FsEntry {
+                    name: item.file_name().to_string_lossy().to_string(),
+                    is_dir: meta.is_dir(),
+                    size: meta.len(),
+                    modified_unix,
+                });
+            }
+            entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+            let body = serde_json::to_vec(&entries)?;
+            let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
+            ws.send(WsMessage::Binary(body.into())).await?;
+            let _ = ws.close(None).await;
+            info!(
+                to = %from_name,
+                node_id = %from_node_id,
+                request_id = %request_id,
+                dir = %dir.display(),
+                count = entries.len(),
+                "listed directory for peer"
+            );
+        }
+        FsCommand::Pull {
+            request_id,
+            reply_channel,
+            path,
+        } => {
+            let target = resolve_under_home(&home, Some(&path))?;
+            if !target.is_file() {
+                return Err(anyhow!("not a regular file: {}", target.display()));
+            }
+            let mut file = File::open(&target).await?;
+            let size = file.metadata().await?.len();
+            let name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file.bin")
+                .to_string();
+            let meta = serde_json::to_vec(&DropMeta { name, size })?;
+            let mut ws = client
+                .open_stream(from_node_id, &reply_channel, &meta)
+                .await?;
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            loop {
+                let n = file.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                ws.send(WsMessage::Binary(buf[..n].to_vec().into())).await?;
+            }
+            let _ = ws.close(None).await;
+            info!(
+                to = %from_name,
+                node_id = %from_node_id,
+                request_id = %request_id,
+                path = %target.display(),
+                bytes = size,
+                "served file pull"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Request a directory listing from `peer`.
+pub async fn request_fs_list(
+    client: &IpcClient,
+    peer_node_id: &str,
+    path: Option<String>,
+) -> Result<Vec<FsEntry>> {
+    let request_id = new_fs_request_id();
+    let reply_channel = format!("{CHANNEL_FS}.{request_id}");
+    let req = serde_json::to_vec(&FsCommand::List {
+        request_id,
+        reply_channel: reply_channel.clone(),
+        path,
+    })?;
+    let ac = client.clone();
+    let ch = reply_channel.clone();
+    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.send_message(peer_node_id, CHANNEL_FS, req).await?;
+
+    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(15), accept_task)
+        .await
+        .context("timed out waiting for directory listing")???;
+    let mut buf = Vec::new();
+    while let Some(frame) = ws.next().await {
+        match frame? {
+            WsMessage::Binary(b) => buf.extend_from_slice(&b),
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+/// Pull a remote file from `peer` and save it atomically to `out_path`.
+pub async fn request_fs_pull(
+    client: &IpcClient,
+    peer_node_id: &str,
+    remote_path: &str,
+    out_path: &Path,
+) -> Result<u64> {
+    let request_id = new_fs_request_id();
+    let reply_channel = format!("{CHANNEL_FS}.{request_id}");
+    let req = serde_json::to_vec(&FsCommand::Pull {
+        request_id,
+        reply_channel: reply_channel.clone(),
+        path: remote_path.to_string(),
+    })?;
+    let ac = client.clone();
+    let ch = reply_channel.clone();
+    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.send_message(peer_node_id, CHANNEL_FS, req).await?;
+
+    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(20), accept_task)
+        .await
+        .context("timed out waiting for pulled file")???;
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).await?;
+    }
+    let part = out_path.with_extension("pull.part");
+    let mut file = File::create(&part).await?;
+    let mut total = 0u64;
+    let res: Result<()> = async {
+        while let Some(frame) = ws.next().await {
+            match frame? {
+                WsMessage::Binary(b) => {
+                    file.write_all(&b).await?;
+                    total += b.len() as u64;
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+        file.flush().await?;
+        drop(file);
+        Ok(())
+    }
+    .await;
+    if let Err(err) = res {
+        let _ = fs::remove_file(&part).await;
+        return Err(err);
+    }
+    fs::rename(&part, out_path).await?;
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +466,20 @@ mod tests {
         assert_eq!(p2.file_name().unwrap(), "note (1).txt");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_under_home_blocks_traversal_escape() {
+        let root = std::env::temp_dir().join(format!("koyukibridge-home-test-{}", std::process::id()));
+        let home = root.join("home");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("ok.txt"), b"ok").unwrap();
+        std::fs::write(root.join("secret.txt"), b"no").unwrap();
+
+        assert!(resolve_under_home(&home, Some("ok.txt")).is_ok());
+        assert!(resolve_under_home(&home, Some("../secret.txt")).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
