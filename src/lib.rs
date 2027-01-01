@@ -4,6 +4,7 @@ pub mod config;
 pub mod confirm;
 pub mod fs;
 pub mod ipc;
+pub mod notif;
 pub mod photo;
 pub mod remote;
 pub mod rules;
@@ -304,6 +305,30 @@ pub async fn send_ring_stop_checked(client: &IpcClient, peer: &str) -> Result<()
     let target = ensure_peer_online(client, peer).await?;
     let command = AppCommand::RingStop;
     send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
+}
+
+pub async fn send_notif_reply_checked(
+    client: &IpcClient,
+    peer: &str,
+    key: &str,
+    text: &str,
+) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let command = AppCommand::NotifReply {
+        key: key.to_string(),
+        text: text.to_string(),
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
+}
+
+pub async fn send_notif_dismiss_checked(client: &IpcClient, peer: &str, key: &str) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let command = AppCommand::NotifDismiss {
+        key: key.to_string(),
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await?;
+    notif::remove_notif(&target.record.node_id, key);
+    Ok(())
 }
 
 pub async fn list_remote_apps_checked(client: &IpcClient, peer: &str) -> Result<Vec<String>> {
@@ -921,6 +946,55 @@ mod tests {
         assert_eq!(
             *seen.lock().unwrap(),
             vec!["caps_request", "stats_request", "list_apps", "ring", "ring_stop"]
+        );
+
+        serving.abort();
+        phone.stop().await;
+        pc.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phone_notif_reply_and_dismiss_e2e() {
+        let (root, pc, phone) = pair("phone-notif").await;
+        let mut messages = phone.node.subscribe_messages();
+        let node = phone.node.clone();
+        let received = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let received_clone = received.clone();
+        let serving = tokio::spawn(async move {
+            while let Ok(msg) = messages.recv().await {
+                let req: serde_json::Value = serde_json::from_slice(&msg.payload).unwrap();
+                let kind = req["type"].as_str().unwrap().to_string();
+                let key = req["key"].as_str().unwrap_or("").to_string();
+                received_clone.lock().unwrap().push((kind.clone(), key));
+                let ack_body = if kind == "notif_reply" && req["text"] == "gone" {
+                    r#"{"error":"notification already dismissed"}"#
+                } else {
+                    r#"{"error":null}"#
+                };
+                let ack = req["ack_channel"].as_str().unwrap();
+                let mut stream = node.open_byte_stream(&msg.from_node_id, ack, Vec::new()).await.unwrap();
+                stream.send.write_all(ack_body.as_bytes()).await.unwrap();
+                stream.send.finish().unwrap();
+                while let Ok(Some(_)) = stream.recv.read(&mut [0; 64]).await {}
+            }
+        });
+
+        let peer = "phone-notif-sender";
+        send_notif_reply_checked(&pc.client, peer, "0|com.whatsapp|1", "Jam 7").await.unwrap();
+        let err = send_notif_reply_checked(&pc.client, peer, "0|com.whatsapp|1", "gone")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already dismissed"));
+        send_notif_dismiss_checked(&pc.client, peer, "0|com.whatsapp|1").await.unwrap();
+
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![
+                ("notif_reply".into(), "0|com.whatsapp|1".into()),
+                ("notif_reply".into(), "0|com.whatsapp|1".into()),
+                ("notif_dismiss".into(), "0|com.whatsapp|1".into()),
+            ]
         );
 
         serving.abort();

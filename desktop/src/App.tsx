@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { IconName } from "./icons";
 import { Applications, Control, Monitor } from "./pages/peer";
+import { Notifications } from "./pages/notifications";
 import { Clipboard, Files, Screen } from "./pages/workspace";
 import { Automation, Settings, Terminal } from "./pages/system";
 import type { BridgeSettings, Ctx, PeerView, Shot, TabId, Transfer } from "./types";
@@ -16,6 +17,7 @@ const NAV: { group: string; items: { id: TabId; label: string; icon: IconName }[
     items: [
       { id: "files", label: "Files & Drop", icon: "folder_open" },
       { id: "clipboard", label: "Clipboard & OTP", icon: "content_paste" },
+      { id: "notifications", label: "Notifications", icon: "notifications" },
       { id: "screen", label: "Screen & Photos", icon: "screenshot_monitor" },
     ],
   },
@@ -35,6 +37,7 @@ const PAGES: Record<TabId, ComponentType<{ ctx: Ctx }>> = {
   control: Control,
   files: Files,
   clipboard: Clipboard,
+  notifications: Notifications,
   screen: Screen,
   monitor: Monitor,
   apps: Applications,

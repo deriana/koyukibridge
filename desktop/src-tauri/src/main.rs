@@ -12,6 +12,9 @@ use koyukibridge::config::{
 };
 use koyukibridge::fs::FsEntry;
 use koyukibridge::ipc::build_ipc_client;
+use koyukibridge::notif::{
+    MirroredNotif, clear_notifs_at, default_notifs_path, load_notifs, remove_notif_at,
+};
 use koyukibridge::photo::PhotoEntry;
 use koyukibridge::remote::MediaAction;
 use koyukibridge::rules::{AutomationRule, default_rules_path, load_rules_from, set_rule_enabled_at};
@@ -192,6 +195,37 @@ async fn send_notify(peer: String, title: String, body: String) -> Result<(), St
 }
 
 #[tauri::command]
+fn list_notifs(limit: usize) -> Vec<MirroredNotif> {
+    load_notifs(limit)
+}
+
+#[tauri::command]
+async fn reply_notif(peer: String, key: String, text: String) -> Result<(), String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::send_notif_reply_checked(&client, &peer, &key, &text)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn dismiss_notif(peer: String, key: String) -> Result<(), String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::send_notif_dismiss_checked(&client, &peer, &key)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+fn remove_local_notif(from_node_id: String, key: String) -> Result<bool, String> {
+    remove_notif_at(&default_notifs_path(), &from_node_id, &key).map_err(err_str)
+}
+
+#[tauri::command]
+fn clear_notifs() -> Result<usize, String> {
+    clear_notifs_at(&default_notifs_path()).map_err(err_str)
+}
+
+#[tauri::command]
 async fn list_photos(peer: String, limit: usize, offset: usize) -> Result<Vec<PhotoEntry>, String> {
     let client = build_ipc_client().map_err(err_str)?;
     koyukibridge::list_remote_photos_checked(&client, &peer, limit, offset)
@@ -345,6 +379,11 @@ fn main() {
             ring_peer,
             ring_stop,
             send_notify,
+            list_notifs,
+            reply_notif,
+            dismiss_notif,
+            remove_local_notif,
+            clear_notifs,
             list_photos,
             pull_photo,
             photo_thumb,

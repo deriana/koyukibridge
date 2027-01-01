@@ -32,7 +32,31 @@ fn new_app_request_id() -> String {
 pub enum AppCommand {
     OpenUrl { url: String },
     Notify { title: String, body: String },
-    NotifMirror { app: String, title: String, body: String },
+    NotifMirror {
+        app: String,
+        title: String,
+        body: String,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        package: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        can_reply: bool,
+        #[serde(default)]
+        ts_ms: u64,
+    },
+    NotifRemoved {
+        key: String,
+    },
+    NotifReply {
+        key: String,
+        text: String,
+    },
+    NotifDismiss {
+        key: String,
+    },
     Launch { alias: String },
     ListApps { request_id: String, reply_channel: String },
     Ring { #[serde(default = "default_ring_secs")] seconds: u32 },
@@ -151,7 +175,7 @@ pub fn notify_local(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
         if let Err(err) = std::process::Command::new("notify-send")
-            .args(["--app-name=Koyuki", &t, &b])
+            .args(["--app-name=Koyuki", "--", &t, &b])
             .status()
         {
             warn!("notify-send unavailable: {err}");
@@ -160,30 +184,39 @@ pub fn notify_local(title: &str, body: &str) {
 
     #[cfg(target_os = "windows")]
     {
-        let xml_esc = |s: &str| {
-            s.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&apos;")
-        };
-        let title_xml = xml_esc(&t).replace('\'', "''");
-        let body_xml = xml_esc(&b).replace('\'', "''");
-        let script = format!(
-            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-             [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
-             $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-             $xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{title_xml}</text><text>{body_xml}</text></binding></visual></toast>'); \
-             $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)"
-        );
-        if let Err(err) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-            .spawn()
-        {
-            warn!("Windows toast notification unavailable: {err}");
+        if let Err(err) = show_windows_toast(&t, &b) {
+            warn!("Windows toast notification unavailable: {err:#}");
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_toast(title: &str, body: &str) -> Result<()> {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::core::HSTRING;
+
+    let xml_esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
+    let payload = format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        xml_esc(title),
+        xml_esc(body)
+    );
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(payload))?;
+    let toast = ToastNotification::CreateToastNotification(&doc)?;
+    let app_id = HSTRING::from(
+        "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&app_id)?;
+    notifier.Show(&toast)?;
+    Ok(())
 }
 
 /// Play a local alert sound to locate the device; can be stopped early via [`ring_stop_local`].
@@ -306,20 +339,53 @@ pub async fn handle_app_message(
             info!(
                 from = %from_name,
                 node_id = %from_node_id,
-                title = %title,
                 "showing desktop notification"
             );
             notify_local(&title, &body);
         }
-        AppCommand::NotifMirror { app, title, body } => {
+        AppCommand::NotifMirror {
+            app,
+            title,
+            body,
+            key,
+            package,
+            category,
+            can_reply,
+            ts_ms,
+        } => {
             info!(
                 from = %from_name,
                 node_id = %from_node_id,
                 app = %app,
-                title = %title,
                 "mirroring notification"
             );
+            let ts = if ts_ms == 0 {
+                crate::clip::now_ms()
+            } else {
+                ts_ms
+            };
+            let entry_key = key.unwrap_or_else(|| format!("legacy-{ts}"));
+            crate::notif::record_notif(crate::notif::MirroredNotif {
+                key: entry_key,
+                app: app.clone(),
+                package: package.unwrap_or_default(),
+                title: title.clone(),
+                body: body.clone(),
+                category: category.unwrap_or_default(),
+                can_reply,
+                ts_ms: ts,
+                from_node_id: from_node_id.to_string(),
+                from_name: from_name.to_string(),
+            });
             notify_local(&format!("[{app}] {title}"), &body);
+        }
+        AppCommand::NotifRemoved { key } => {
+            crate::notif::remove_notif(from_node_id, &key);
+        }
+        AppCommand::NotifReply { .. } | AppCommand::NotifDismiss { .. } => {
+            return Err(anyhow!(
+                "notification reply/dismiss is only handled on phone peers"
+            ));
         }
         AppCommand::Launch { alias } => {
             info!(

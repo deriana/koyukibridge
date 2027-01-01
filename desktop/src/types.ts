@@ -64,6 +64,19 @@ export interface ClipHistoryEntry {
   pinned: boolean;
 }
 
+export interface MirroredNotif {
+  key: string;
+  app: string;
+  package: string;
+  title: string;
+  body: string;
+  category: string;
+  can_reply: boolean;
+  ts_ms: number;
+  from_node_id: string;
+  from_name: string;
+}
+
 export interface BridgeSettings {
   drop_dir: string;
   backup_dir: string;
@@ -100,6 +113,7 @@ export type TabId =
   | "control"
   | "files"
   | "clipboard"
+  | "notifications"
   | "screen"
   | "monitor"
   | "apps"
