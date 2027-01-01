@@ -10,7 +10,7 @@ use koyukibridge::{
     peek_screen_checked, pull_remote_fs_checked, request_screenshot_checked,
     request_sys_stats_checked, run_standalone_daemon, send_launch_checked, send_media_checked,
     send_notify_checked, send_open_url_checked, send_power_checked, send_wol_checked,
-    ssh_proxy_checked,
+    ssh_checked, ssh_proxy_checked,
 };
 use std::path::PathBuf;
 use tracing::info;
@@ -142,6 +142,11 @@ enum Command {
     },
     /// Back up a photo file to a peer's Pictures/KoyukiBackup folder (`koyuki.photo`).
     BackupPhoto { peer: String, file: PathBuf },
+    /// Open an interactive SSH session to an online peer in one command (`koyuki.term`).
+    Ssh {
+        peer: String,
+        user: Option<String>,
+    },
     /// Start a local TCP proxy tunneled over `koyuki.term` to a peer's `127.0.0.1:22`.
     SshProxy {
         peer: String,
@@ -272,6 +277,10 @@ async fn main() -> Result<()> {
             let sent = backup_photo_checked(&client, &peer, &file).await?;
             info!("backed up {} ({sent} bytes) to {peer}", file.display());
             Ok(())
+        }
+        Command::Ssh { peer, user } => {
+            let client = build_ipc_client()?;
+            ssh_checked(&client, &peer, user.as_deref()).await
         }
         Command::SshProxy { peer, local_port } => {
             let client = build_ipc_client()?;

@@ -131,6 +131,75 @@ pub async fn handle_term_message(
     Ok(())
 }
 
+/// Bind an ephemeral local port, tunnel it over `koyuki.term` to `peer`'s port 22,
+/// and launch an interactive `ssh` session in the same terminal.
+pub async fn run_ssh_session(
+    client: &IpcClient,
+    peer_node_id: &str,
+    user: Option<&str>,
+) -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let client_bg = client.clone();
+    let peer_bg = peer_node_id.to_string();
+
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((tcp, _addr)) = listener.accept().await {
+            let req_id = new_request_id();
+            let stream_channel = stream_channel_for(&req_id);
+            let client_c = client_bg.clone();
+            let peer_c = peer_bg.clone();
+            tokio::spawn(async move {
+                let Ok(req) = serde_json::to_vec(&TermCommand::SshOpen {
+                    request_id: req_id,
+                    stream_channel: stream_channel.clone(),
+                    target_port: SSH_PORT,
+                }) else {
+                    return;
+                };
+                let ac = client_c.clone();
+                let ch = stream_channel.clone();
+                let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                if client_c.send_message(&peer_c, CHANNEL_TERM, req).await.is_err() {
+                    accept_task.abort();
+                    return;
+                }
+                if let Ok(Ok(Ok((_notice, ws)))) =
+                    tokio::time::timeout(Duration::from_secs(10), accept_task).await
+                {
+                    bridge_tcp_and_ws(tcp, ws).await;
+                }
+            });
+        }
+    });
+
+    let target = match user.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(u) => format!("{u}@127.0.0.1"),
+        None => "127.0.0.1".to_string(),
+    };
+    let host_alias = format!("koyuki-{peer_node_id}");
+    let status = tokio::process::Command::new("ssh")
+        .args([
+            "-p",
+            &port.to_string(),
+            "-o",
+            &format!("HostKeyAlias={host_alias}"),
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            &target,
+        ])
+        .status()
+        .await
+        .context("failed to launch `ssh` — make sure OpenSSH client is installed")?;
+
+    proxy_task.abort();
+    if !status.success() {
+        return Err(anyhow!("ssh exited with {status}"));
+    }
+    Ok(())
+}
+
 /// Listen on `127.0.0.1:<local_port>` and tunnel each connection to `peer`'s `127.0.0.1:22`.
 pub async fn run_ssh_proxy(client: &IpcClient, peer_node_id: &str, local_port: u16) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", local_port))

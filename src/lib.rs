@@ -29,7 +29,7 @@ use remote::{
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use sys::{CHANNEL_SYS, PowerAction, SysCommand, SysStats, handle_sys_message, request_sys_stats};
-use term::{CHANNEL_TERM, handle_term_message, run_ssh_proxy};
+use term::{CHANNEL_TERM, handle_term_message, run_ssh_proxy, run_ssh_session};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
@@ -322,6 +322,11 @@ pub async fn backup_photo_checked(client: &IpcClient, peer: &str, file: &Path) -
 pub async fn ssh_proxy_checked(client: &IpcClient, peer: &str, local_port: u16) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
     run_ssh_proxy(client, &target.record.node_id, local_port).await
+}
+
+pub async fn ssh_checked(client: &IpcClient, peer: &str, user: Option<&str>) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    run_ssh_session(client, &target.record.node_id, user).await
 }
 
 async fn sleep_or_shutdown(dur: std::time::Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
