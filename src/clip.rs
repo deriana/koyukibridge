@@ -114,8 +114,11 @@ pub fn parse_incoming_clip(raw: &[u8]) -> Option<ClipPacket> {
     })
 }
 
-/// Extract a 4–8 digit OTP code when accompanied by an OTP/verification keyword.
+/// Extract a 4–8 digit OTP code only from short OTP-like messages (never long docs/prompts).
 pub fn extract_otp(text: &str) -> Option<String> {
+    if text.len() > 200 || text.lines().count() > 3 {
+        return None;
+    }
     let lower = text.to_ascii_lowercase();
     let keyword_pos = OTP_KEYWORDS.iter().filter_map(|kw| lower.find(kw)).min()?;
 
@@ -330,6 +333,10 @@ mod tests {
         assert_eq!(extract_otp("Call +628123456789 for OTP"), None);
         assert_eq!(extract_otp("OTP code expires on 2026-01-02"), None);
         assert_eq!(extract_otp("Your verification code is 1234.56"), None);
+        let long_prompt = format!("{} Kode OTP v0.2 test: 842619", "lorem ipsum ".repeat(25));
+        assert_eq!(extract_otp(&long_prompt), None);
+        let multi_line = "line 1\nline 2\nline 3\nKode OTP: 842619";
+        assert_eq!(extract_otp(multi_line), None);
     }
 
     #[test]
