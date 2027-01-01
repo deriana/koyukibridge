@@ -1,18 +1,22 @@
+pub mod app;
 pub mod clip;
 pub mod fs;
 pub mod ipc;
 pub mod remote;
+pub mod sys;
 
 use anyhow::Result;
+use app::{AppCommand, CHANNEL_APP, handle_app_message, validate_http_url};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clip::{CHANNEL_CLIP, LoopGuard, apply_incoming_clip, parse_incoming_clip, run_clipboard_watcher};
 use fs::{CHANNEL_FS, default_drop_dir, receive_drop_stream, send_drop_file};
 use ipc::{Backoff, build_ipc_client};
 use koyuki_ipc::{IpcClient, IpcEvent};
-use remote::{CHANNEL_REMOTE, handle_remote_message, request_screenshot};
+use remote::{CHANNEL_REMOTE, MediaAction, RemoteCommand, handle_remote_message, request_screenshot};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use sys::{CHANNEL_SYS, PowerAction, SysCommand, SysStats, handle_sys_message, request_sys_stats};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
@@ -175,6 +179,79 @@ pub async fn request_screenshot_checked(client: &IpcClient, peer: &str, out: &Pa
     request_screenshot(client, &target.record.node_id, out).await
 }
 
+pub async fn request_sys_stats_checked(client: &IpcClient, peer: &str) -> Result<SysStats> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_sys_stats(client, &target.record.node_id).await
+}
+
+pub async fn send_wol_checked(
+    client: &IpcClient,
+    peer: &str,
+    mac: &str,
+    broadcast: Option<String>,
+) -> Result<()> {
+    sys::build_wol_packet(mac)?;
+    let target = ensure_peer_online(client, peer).await?;
+    let payload = serde_json::to_vec(&SysCommand::WakeOnLan {
+        mac: mac.to_string(),
+        broadcast,
+    })?;
+    client
+        .send_message(&target.record.node_id, CHANNEL_SYS, payload)
+        .await
+}
+
+pub async fn send_power_checked(
+    client: &IpcClient,
+    peer: &str,
+    action: PowerAction,
+) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let payload = serde_json::to_vec(&SysCommand::Power { action })?;
+    client
+        .send_message(&target.record.node_id, CHANNEL_SYS, payload)
+        .await
+}
+
+pub async fn send_open_url_checked(client: &IpcClient, peer: &str, url: &str) -> Result<()> {
+    let safe = validate_http_url(url)?;
+    let target = ensure_peer_online(client, peer).await?;
+    let payload = serde_json::to_vec(&AppCommand::OpenUrl {
+        url: safe.to_string(),
+    })?;
+    client
+        .send_message(&target.record.node_id, CHANNEL_APP, payload)
+        .await
+}
+
+pub async fn send_notify_checked(
+    client: &IpcClient,
+    peer: &str,
+    title: &str,
+    body: &str,
+) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let payload = serde_json::to_vec(&AppCommand::Notify {
+        title: title.to_string(),
+        body: body.to_string(),
+    })?;
+    client
+        .send_message(&target.record.node_id, CHANNEL_APP, payload)
+        .await
+}
+
+pub async fn send_media_checked(
+    client: &IpcClient,
+    peer: &str,
+    action: MediaAction,
+) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let payload = serde_json::to_vec(&RemoteCommand::Media { action })?;
+    client
+        .send_message(&target.record.node_id, CHANNEL_REMOTE, payload)
+        .await
+}
+
 async fn sleep_or_shutdown(dur: std::time::Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(dur) => false,
@@ -191,7 +268,7 @@ async fn run_session(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut events = client
-        .subscribe_events(&[CHANNEL_CLIP, CHANNEL_REMOTE])
+        .subscribe_events(&[CHANNEL_CLIP, CHANNEL_REMOTE, CHANNEL_SYS, CHANNEL_APP])
         .await?;
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -260,6 +337,23 @@ async fn run_session(
                             tokio::spawn(async move {
                                 if let Err(err) = handle_remote_message(&remote_client, &from_node_id, &from_name, &raw).await {
                                     warn!("remote request from '{from_name}' ({from_node_id}) failed: {err:#}");
+                                }
+                            });
+                        }
+                        CHANNEL_SYS => {
+                            let sys_client = client.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_sys_message(&sys_client, &from_node_id, &from_name, &raw).await {
+                                    warn!("sys request from '{from_name}' ({from_node_id}) failed: {err:#}");
+                                }
+                            });
+                        }
+                        CHANNEL_APP => {
+                            let src_name = from_name.clone();
+                            let src_id = from_node_id.clone();
+                            tokio::task::spawn_blocking(move || {
+                                if let Err(err) = handle_app_message(&src_id, &src_name, &raw) {
+                                    warn!("app command from '{src_name}' ({src_id}) failed: {err:#}");
                                 }
                             });
                         }
