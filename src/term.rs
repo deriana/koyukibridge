@@ -131,6 +131,67 @@ pub async fn handle_term_message(
     Ok(())
 }
 
+/// Bridge stdin/stdout directly to `peer`'s `127.0.0.1:22` for OpenSSH `ProxyCommand` (`scp`/VS Code Remote-SSH).
+pub async fn run_ssh_stdio(client: &IpcClient, peer_node_id: &str) -> Result<()> {
+    let req_id = new_request_id();
+    let stream_channel = stream_channel_for(&req_id);
+    let req = serde_json::to_vec(&TermCommand::SshOpen {
+        request_id: req_id,
+        stream_channel: stream_channel.clone(),
+        target_port: SSH_PORT,
+    })?;
+
+    let ac = client.clone();
+    let ch = stream_channel.clone();
+    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.send_message(peer_node_id, CHANNEL_TERM, req).await?;
+
+    let (_notice, ws) = tokio::time::timeout(Duration::from_secs(10), accept_task)
+        .await
+        .context("timed out waiting for SSH stdio stream")???;
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+
+    let in_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        loop {
+            match stdin.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if ws_tx
+                        .send(WsMessage::Binary(buf[..n].to_vec().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ws_tx.close().await;
+    });
+
+    let out_task = tokio::spawn(async move {
+        while let Some(Ok(frame)) = ws_rx.next().await {
+            match frame {
+                WsMessage::Binary(b) => {
+                    if stdout.write_all(&b).await.is_err() {
+                        break;
+                    }
+                    let _ = stdout.flush().await;
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let _ = tokio::join!(in_task, out_task);
+    Ok(())
+}
+
 /// Bind an ephemeral local port, tunnel it over `koyuki.term` to `peer`'s port 22,
 /// and launch an interactive `ssh` session in the same terminal.
 pub async fn run_ssh_session(

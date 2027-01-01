@@ -1,19 +1,44 @@
 //! URL handoff and desktop notifications over `koyuki.app`.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
+use futures_util::{SinkExt, StreamExt};
+use koyuki_ipc::IpcClient;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{info, warn};
 
 pub const CHANNEL_APP: &str = "koyuki.app";
+static APP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn new_app_request_id() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!(
+        "app-{}-{ms}-{}",
+        std::process::id(),
+        APP_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AppCommand {
     OpenUrl { url: String },
     Notify { title: String, body: String },
+    NotifMirror { app: String, title: String, body: String },
     Launch { alias: String },
+    ListApps { request_id: String, reply_channel: String },
+    Ring { #[serde(default = "default_ring_secs")] seconds: u32 },
+}
+
+fn default_ring_secs() -> u32 {
+    3
 }
 
 fn app_allowlist_path() -> PathBuf {
@@ -105,8 +130,11 @@ pub fn open_url_local(url: &str) -> Result<()> {
     }
 }
 
-/// Show a best-effort local desktop notification (never fails the daemon if unavailable).
+/// Show a best-effort local desktop notification (respects `enable_notify` setting).
 pub fn notify_local(title: &str, body: &str) {
+    if !crate::config::load_settings().enable_notify {
+        return;
+    }
     let t = title.chars().take(120).collect::<String>();
     let b = body.chars().take(300).collect::<String>();
 
@@ -141,8 +169,35 @@ pub fn notify_local(title: &str, body: &str) {
     }
 }
 
+/// Play a short local alert sound to locate the device.
+pub fn ring_local(seconds: u32) {
+    let secs = seconds.clamp(1, 15);
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            "for ($i=0; $i -lt {secs}; $i++) {{ [console]::Beep(880, 300); Start-Sleep -Milliseconds 700 }}"
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        notify_local("Koyuki Ring", &format!("Ringing device ({secs}s)"));
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("for i in $(seq 1 {secs}); do printf '\\a'; sleep 1; done"))
+            .spawn();
+    }
+}
+
 /// Handle an incoming `koyuki.app` command.
-pub fn handle_app_message(from_node_id: &str, from_name: &str, raw: &[u8]) -> Result<()> {
+pub async fn handle_app_message(
+    client: &IpcClient,
+    from_node_id: &str,
+    from_name: &str,
+    raw: &[u8],
+) -> Result<()> {
     let cmd: AppCommand = serde_json::from_slice(raw)?;
     match cmd {
         AppCommand::OpenUrl { url } => {
@@ -164,6 +219,16 @@ pub fn handle_app_message(from_node_id: &str, from_name: &str, raw: &[u8]) -> Re
             );
             notify_local(&title, &body);
         }
+        AppCommand::NotifMirror { app, title, body } => {
+            info!(
+                from = %from_name,
+                node_id = %from_node_id,
+                app = %app,
+                title = %title,
+                "mirroring notification"
+            );
+            notify_local(&format!("[{app}] {title}"), &body);
+        }
         AppCommand::Launch { alias } => {
             info!(
                 from = %from_name,
@@ -173,8 +238,52 @@ pub fn handle_app_message(from_node_id: &str, from_name: &str, raw: &[u8]) -> Re
             );
             launch_app_local(&alias)?;
         }
+        AppCommand::ListApps {
+            request_id,
+            reply_channel,
+        } => {
+            let mut aliases: Vec<String> = load_app_allowlist().into_keys().collect();
+            aliases.sort();
+            let body = serde_json::to_vec(&aliases)?;
+            let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
+            ws.send(WsMessage::Binary(body.into())).await?;
+            let _ = ws.close(None).await;
+            info!(to = %from_name, request_id = %request_id, count = aliases.len(), "listed apps");
+        }
+        AppCommand::Ring { seconds } => {
+            info!(from = %from_name, node_id = %from_node_id, seconds = seconds, "ringing device");
+            ring_local(seconds);
+        }
     }
     Ok(())
+}
+
+/// Request allowlisted app aliases from `peer`.
+pub async fn request_app_list(client: &IpcClient, peer_node_id: &str) -> Result<Vec<String>> {
+    let request_id = new_app_request_id();
+    let reply_channel = format!("{CHANNEL_APP}.{request_id}");
+    let req = serde_json::to_vec(&AppCommand::ListApps {
+        request_id,
+        reply_channel: reply_channel.clone(),
+    })?;
+    let ac = client.clone();
+    let ch = reply_channel.clone();
+    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.send_message(peer_node_id, CHANNEL_APP, req).await?;
+
+    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(10), accept_task)
+        .await
+        .context("timed out waiting for app list")???;
+    let mut buf = Vec::new();
+    while let Some(frame) = ws.next().await {
+        match frame? {
+            WsMessage::Binary(b) => buf.extend_from_slice(&b),
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    Ok(serde_json::from_slice(&buf)?)
 }
 
 #[cfg(test)]

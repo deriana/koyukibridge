@@ -41,6 +41,51 @@ pub enum SysCommand {
     Power {
         action: PowerAction,
     },
+    CapsRequest {
+        request_id: String,
+        #[serde(default = "default_sys_channel")]
+        reply_channel: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BridgeCaps {
+    pub version: String,
+    pub os: String,
+    pub can_unlock: bool,
+    pub features: Vec<String>,
+}
+
+pub fn local_caps() -> BridgeCaps {
+    let mut features = vec![
+        "clip",
+        "clip_image",
+        "clip_history",
+        "drop_resume",
+        "fs_explorer",
+        "photo_explorer",
+        "photo_backup",
+        "photo_thumb",
+        "remote_shot",
+        "remote_peek_delta",
+        "remote_media",
+        "remote_input",
+        "app_launch",
+        "app_notify",
+        "app_ring",
+        "ssh_tunnel",
+        "theme_sync",
+    ];
+    let can_unlock = cfg!(target_os = "linux");
+    if can_unlock {
+        features.push("unlock");
+    }
+    BridgeCaps {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        can_unlock,
+        features: features.into_iter().map(String::from).collect(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -332,8 +377,46 @@ pub async fn handle_sys_message(
             );
             tokio::task::spawn_blocking(move || execute_power_action(action)).await??;
         }
+        SysCommand::CapsRequest {
+            request_id,
+            reply_channel,
+        } => {
+            let body = serde_json::to_vec(&local_caps())?;
+            let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
+            ws.send(WsMessage::Binary(body.into())).await?;
+            let _ = ws.close(None).await;
+            info!(to = %from_name, request_id = %request_id, "sent bridge capabilities");
+        }
     }
     Ok(())
+}
+
+/// Request engine capabilities and version from an online peer.
+pub async fn request_caps(client: &IpcClient, peer: &str) -> Result<BridgeCaps> {
+    let request_id = new_request_id();
+    let reply_channel = reply_channel_for(&request_id);
+    let req = serde_json::to_vec(&SysCommand::CapsRequest {
+        request_id,
+        reply_channel: reply_channel.clone(),
+    })?;
+    let ac = client.clone();
+    let ch = reply_channel.clone();
+    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.send_message(peer, CHANNEL_SYS, req).await?;
+
+    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(10), accept_task)
+        .await
+        .context("timed out waiting for caps stream")???;
+    let mut buf = Vec::new();
+    while let Some(frame) = ws.next().await {
+        match frame? {
+            WsMessage::Binary(b) => buf.extend_from_slice(&b),
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    Ok(serde_json::from_slice(&buf)?)
 }
 
 /// Request live system stats from an online peer over a unique reply channel.
