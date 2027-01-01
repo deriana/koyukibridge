@@ -1154,19 +1154,32 @@ pub async fn request_screenshot(client: &IpcClient, peer: &str, out_path: &Path)
     Ok(total)
 }
 
+/// The focused (or first) monitor in the answer of `hyprctl monitors -j`.
+fn focused_monitor(monitors_json: &serde_json::Value) -> Option<&serde_json::Value> {
+    let list = monitors_json.as_array()?;
+    list.iter()
+        .find(|m| m["focused"].as_bool() == Some(true))
+        .or_else(|| list.first())
+}
+
+/// Name of the monitor that `mouse_to` acts on, so that screen sharing shows the same one.
+#[cfg(target_os = "linux")]
+pub fn focused_hyprland_monitor_name() -> Option<String> {
+    let out = std::process::Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output()
+        .ok()?;
+    let monitors: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    Some(focused_monitor(&monitors)?["name"].as_str()?.to_string())
+}
+
 /// Map normalized `0..=65535` coordinates onto the focused (or first) Hyprland monitor's logical pixels.
 pub fn map_hyprland_monitor_coords(
     monitors_json: &serde_json::Value,
     x: i32,
     y: i32,
 ) -> Result<(i32, i32)> {
-    let list = monitors_json
-        .as_array()
-        .ok_or_else(|| anyhow!("expected JSON array from `hyprctl monitors -j`"))?;
-    let mon = list
-        .iter()
-        .find(|m| m["focused"].as_bool() == Some(true))
-        .or_else(|| list.first())
+    let mon = focused_monitor(monitors_json)
         .ok_or_else(|| anyhow!("no monitors reported by `hyprctl monitors -j`"))?;
     let origin_x = mon["x"].as_f64().unwrap_or(0.0);
     let origin_y = mon["y"].as_f64().unwrap_or(0.0);

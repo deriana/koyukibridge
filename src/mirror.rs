@@ -7,11 +7,13 @@ use anyhow::{Context, Result, anyhow};
 use koyuki_ipc::IpcClient;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
-use tokio::task::AbortHandle;
-use tracing::{info, warn};
+use tokio::task::{AbortHandle, JoinHandle};
+use tracing::{debug, info, warn};
 
 /// Ports 5554..=5585 are scanned by ADB as emulators (causing duplicate devices);
 /// ports 27183..=27199 are used by scrcpy itself.
@@ -275,16 +277,77 @@ pub fn spawn_adb_tunnel_proxy(
     task.abort_handle()
 }
 
+/// Reads a tool's stderr until it ends (an unread pipe would freeze the tool) and remembers the
+/// line that best explains a failure.
+pub(crate) struct StderrReason {
+    line: Arc<Mutex<String>>,
+    task: JoinHandle<()>,
+}
+
+impl StderrReason {
+    /// The child must have been spawned with a piped stderr.
+    pub(crate) fn watch(child: &mut Child) -> Self {
+        let line = Arc::new(Mutex::new(String::new()));
+        let kept = line.clone();
+        let stderr = child.stderr.take();
+        let task = tokio::spawn(async move {
+            let Some(stderr) = stderr else { return };
+            let mut lines = BufReader::new(stderr).split(b'\n');
+            while let Ok(Some(raw)) = lines.next_segment().await {
+                let text = String::from_utf8_lossy(&raw);
+                debug!("tool: {}", text.trim());
+                if let Ok(mut best) = kept.lock() {
+                    keep_reason(&mut best, &text);
+                }
+            }
+        });
+        Self { line, task }
+    }
+
+    /// Call this after the tool has exited. Empty when it printed nothing.
+    pub(crate) async fn get(&mut self) -> String {
+        // Something that the tool started may still hold the pipe open.
+        let _ = tokio::time::timeout(Duration::from_millis(500), &mut self.task).await;
+        self.line.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+}
+
+/// The first line marked ERROR is the cause; without one, the last line says the most.
+fn keep_reason(best: &mut String, line: &str) {
+    let line = line.trim();
+    if !line.is_empty() && !best.contains("ERROR") {
+        *best = line.chars().take(300).collect();
+    }
+}
+
 /// Active scrcpy mirror process + its local ADB tunnel.
 pub struct RunningMirror {
     pub serial: String,
     pub port: u16,
     pub adb_path: PathBuf,
     pub tunnel: AbortHandle,
-    pub child: Child,
+    child: Child,
+    stderr: StderrReason,
 }
 
 impl RunningMirror {
+    /// Wait until the scrcpy window closes. Fails with scrcpy's own reason if it did not end well.
+    pub async fn wait(&mut self) -> Result<()> {
+        let exit = self
+            .child
+            .wait()
+            .await
+            .context("failed waiting for scrcpy process")?;
+        if exit.success() {
+            return Ok(());
+        }
+        let reason = self.stderr.get().await;
+        if reason.is_empty() {
+            return Err(anyhow!("scrcpy exited with {exit}"));
+        }
+        Err(anyhow!("scrcpy failed: {reason}"))
+    }
+
     pub async fn cleanup(&mut self) {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
@@ -352,7 +415,7 @@ pub async fn start_mirror_session(
         .kill_on_drop(true);
     apply_no_window(&mut cmd);
 
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
             tunnel.abort();
@@ -361,12 +424,14 @@ pub async fn start_mirror_session(
         }
     };
 
+    let stderr = StderrReason::watch(&mut child);
     Ok(RunningMirror {
         serial,
         port,
         adb_path,
         tunnel,
         child,
+        stderr,
     })
 }
 
@@ -390,15 +455,9 @@ pub async fn run_mirror_cli(
     )
     .await?;
 
-    let status = session.child.wait().await;
-    session.tunnel.abort();
-    adb_disconnect(&session.adb_path, &session.serial).await;
-
-    let exit = status.context("failed waiting for scrcpy process")?;
-    if !exit.success() {
-        return Err(anyhow!("scrcpy exited with {exit}"));
-    }
-    Ok(())
+    let ended = session.wait().await;
+    session.cleanup().await;
+    ended
 }
 
 #[cfg(test)]
@@ -446,6 +505,50 @@ mod tests {
         assert!(app_low.contains(&"--no-audio".to_string()));
 
         assert!(build_scrcpy_args("127.0.0.1:41000", "Bad", Some("+com.whatsapp"), false).is_err());
+    }
+
+    #[test]
+    fn keep_reason_prefers_the_first_error_over_later_lines() {
+        let mut best = String::new();
+        for line in ["INFO: starting\r", "", "WARN: slow"] {
+            keep_reason(&mut best, line);
+        }
+        assert_eq!(best, "WARN: slow");
+        for line in ["[server] ERROR: no such app", "ERROR: Server connection failed", "bye"] {
+            keep_reason(&mut best, line);
+        }
+        assert_eq!(best, "[server] ERROR: no such app");
+    }
+
+    #[tokio::test]
+    async fn a_noisy_tool_neither_freezes_nor_hides_its_error() {
+        #[cfg(target_os = "windows")]
+        let (shell, flag, script) = (
+            "cmd",
+            "/c",
+            "(for /l %i in (1,1,6000) do @echo ERROR: line %i of a long log) 1>&2 & exit 3",
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (shell, flag, script) = (
+            "sh",
+            "-c",
+            "for i in $(seq 1 6000); do echo \"ERROR: line $i of a long log\"; done 1>&2; exit 3",
+        );
+        let mut child = Command::new(shell)
+            .args([flag, script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stderr = StderrReason::watch(&mut child);
+        let exit = tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await
+            .expect("a full stderr pipe must not block the tool")
+            .unwrap();
+        assert_eq!(exit.code(), Some(3));
+        assert_eq!(stderr.get().await, "ERROR: line 1 of a long log");
     }
 
     #[tokio::test]

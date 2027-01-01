@@ -2,7 +2,8 @@
 //!
 //! Protocol:
 //! 1. Phone opens stream with meta `{"quality":"high"}` or `{"quality":"low"}`.
-//! 2. PC responds with `ok {"width":W,"height":H}\n` or `error: <reason>\n`.
+//! 2. PC responds with `ok {"width":W,"height":H}\n` once the first frame is captured, or with
+//!    `error: <reason>\n`.
 //! 3. PC sends framed H.264 Annex B access units: `[len:u32 BE][flags:u8 (1=keyframe)][seq:u32 BE][bytes]`.
 //! 4. Phone sends `{"seen":<seq>}\n` every 10 displayed frames; PC drops to the next keyframe or
 //!    downgrades quality if the phone falls more than ~1 second behind.
@@ -251,7 +252,8 @@ pub enum FrameDecision {
 
 /// Tracks viewer `seen` feedback so slow links never accumulate unbounded latency.
 /// Drops delta frames until the next keyframe once lag exceeds ~1 second, and requests a
-/// quality downgrade when congestion persists across multiple keyframe intervals.
+/// quality downgrade when congestion persists across multiple keyframe intervals. Hiccups that are
+/// followed by [`HEALTHY_SECS`] of smooth streaming are forgotten.
 #[derive(Debug)]
 pub struct LagController {
     lag_threshold: u32,
@@ -259,8 +261,11 @@ pub struct LagController {
     seen_seq: u32,
     dropping_until_keyframe: bool,
     drop_episodes: u32,
+    sent_since_episode: u32,
     can_downgrade: bool,
 }
+
+const HEALTHY_SECS: u32 = 30;
 
 impl LagController {
     pub fn new(fps: u32, initial_seq: u32, can_downgrade: bool) -> Self {
@@ -270,6 +275,7 @@ impl LagController {
             seen_seq: initial_seq,
             dropping_until_keyframe: false,
             drop_episodes: 0,
+            sent_since_episode: 0,
             can_downgrade,
         }
     }
@@ -284,6 +290,7 @@ impl LagController {
         let lag = self.sent_seq.saturating_sub(self.seen_seq);
         if !self.dropping_until_keyframe && lag > self.lag_threshold {
             self.dropping_until_keyframe = true;
+            self.sent_since_episode = 0;
             self.drop_episodes += 1;
             if self.can_downgrade && self.drop_episodes >= 3 {
                 return FrameDecision::DowngradeQuality;
@@ -307,6 +314,11 @@ impl LagController {
             self.dropping_until_keyframe = false;
         }
 
+        self.sent_since_episode = self.sent_since_episode.saturating_add(1);
+        // The threshold is about one second of frames.
+        if self.sent_since_episode >= self.lag_threshold * HEALTHY_SECS {
+            self.drop_episodes = 0;
+        }
         self.sent_seq = self.sent_seq.wrapping_add(1);
         FrameDecision::Send
     }
@@ -391,8 +403,6 @@ fn spawn_capture_process(quality: ScreenQuality) -> Result<(Child, u32, u32, u32
                 "1",
                 "-force_key_frames",
                 "expr:gte(t,n_forced*2)",
-                "-bsf:v",
-                "dump_extra=freq=keyframe",
                 "-bf",
                 "0",
                 "-b:v",
@@ -440,37 +450,53 @@ fn spawn_capture_process(quality: ScreenQuality) -> Result<(Child, u32, u32, u32
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     let child = cmd.spawn().context("failed to start ffmpeg screen capture")?;
     Ok((child, w, h, fps))
 }
 
+/// Arguments that make `wf-recorder` write raw H.264 that [`AudSplitter`] can cut into frames.
+pub fn wf_recorder_args(quality: ScreenQuality, monitor: Option<&str>) -> Vec<String> {
+    let (w, h, fps, bitrate) = quality.params();
+    let mut args: Vec<String> = ["-c", "libx264", "-x", "yuv420p", "-m", "h264"]
+        .map(String::from)
+        .into();
+    for param in [
+        "preset=ultrafast".to_string(),
+        "tune=zerolatency".to_string(),
+        "threads=1".to_string(),
+        // Without delimiters no frame can be told apart from the next.
+        "aud=1".to_string(),
+        format!("g={}", fps * 2),
+        // wf-recorder sets crf=20 by itself, which would win over the bitrate.
+        "crf=-1".to_string(),
+        format!("b={bitrate}"),
+    ] {
+        args.extend(["-p".to_string(), param]);
+    }
+    args.extend(["-F".to_string(), format!("scale={w}:{h}")]);
+    args.extend(["-r".to_string(), fps.to_string()]);
+    // Record a still screen too: a frame is only complete once the next one starts.
+    args.push("-D".to_string());
+    if let Some(name) = monitor {
+        // With several monitors it would otherwise ask which one on stdin.
+        args.extend(["-o".to_string(), name.to_string()]);
+    }
+    args.extend(["-f".to_string(), "/dev/stdout".to_string()]);
+    args
+}
+
 #[cfg(target_os = "linux")]
 fn spawn_capture_process(quality: ScreenQuality) -> Result<(Child, u32, u32, u32)> {
     let (w, h, fps, _bitrate) = quality.params();
-    let gop = format!("keyint={}", fps * 2);
+    let monitor = crate::remote::focused_hyprland_monitor_name();
     let mut cmd = Command::new("wf-recorder");
-    cmd.args([
-        "-c",
-        "libx264",
-        "-p",
-        "preset=ultrafast",
-        "-p",
-        "tune=zerolatency",
-        "-p",
-        &gop,
-        "-x",
-        "yuv420p",
-        "-m",
-        "h264",
-        "-f",
-        "/dev/stdout",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .kill_on_drop(true);
+    cmd.args(wf_recorder_args(quality, monitor.as_deref()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let child = cmd.spawn().context(
         "screen share on Linux/Hyprland requires `wf-recorder` (with WAYLAND_DISPLAY set)",
     )?;
@@ -527,11 +553,9 @@ where
         + futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error>
         + Unpin,
 {
-    if send_header {
-        let header = format!("ok {{\"width\":{width},\"height\":{height}}}\n");
-        ws.send(WsMessage::Binary(header.into_bytes().into())).await?;
-    }
-
+    // Sent together with the first frame, so that a capture that never starts can still say why.
+    let mut header =
+        send_header.then(|| format!("ok {{\"width\":{width},\"height\":{height}}}\n"));
     let mut lag = LagController::new(fps, *seq_cursor, can_downgrade);
     let mut feedback_buf = Vec::<u8>::new();
     let mut setting_tick = tokio::time::interval(Duration::from_secs(1));
@@ -578,6 +602,9 @@ where
                         break;
                     }
                     FrameDecision::Send => {
+                        if let Some(line) = header.take() {
+                            ws.send(WsMessage::Binary(line.into_bytes().into())).await?;
+                        }
                         let pkt = encode_screen_frame(lag.current_seq(), key, &frame);
                         if ws.send(WsMessage::Binary(pkt.into())).await.is_err() {
                             outcome = StreamEnd::Closed;
@@ -637,8 +664,9 @@ where
 
     let mut retries = 0u32;
     let mut seq_cursor = 0u32;
-    let mut header_sent = false;
     loop {
+        // The header goes out with the first frame.
+        let header_sent = seq_cursor > 0;
         if *cancel_rx.borrow() || !crate::config::load_settings().enable_screen_share {
             break;
         }
@@ -659,6 +687,8 @@ where
             }
             return Err(anyhow!("capture stdout unavailable"));
         };
+
+        let mut stderr = crate::mirror::StderrReason::watch(&mut child);
 
         let (frame_tx, frame_rx) = mpsc::channel::<Vec<u8>>(8);
         let reader_task = tokio::spawn(async move {
@@ -692,7 +722,6 @@ where
             true,
         )
         .await;
-        header_sent = true;
 
         reader_task.abort();
         let _ = child.kill().await;
@@ -714,7 +743,14 @@ where
                     retries = 0;
                 }
                 retries += 1;
+                let reason = stderr.get().await;
+                warn!("screen capture ended by itself: {reason}");
                 if retries > 3 {
+                    if seq_cursor == 0 {
+                        let text = format!("screen capture failed: {reason}");
+                        send_screen_error(&mut ws, &text).await;
+                        return Err(anyhow!(text));
+                    }
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -783,6 +819,52 @@ mod tests {
         assert_eq!(lag.on_frame(false), FrameDecision::Drop);
         assert_eq!(lag.on_frame(true), FrameDecision::Send);
         assert_eq!(lag.on_frame(false), FrameDecision::DowngradeQuality);
+    }
+
+    #[test]
+    fn rare_hiccups_are_forgotten_but_steady_lag_still_downgrades() {
+        let mut lag = LagController::new(30, 0, true);
+        let stall = |lag: &mut LagController| {
+            (0..32).map(|_| lag.on_frame(false)).last().unwrap()
+        };
+        for _ in 0..5 {
+            assert_eq!(stall(&mut lag), FrameDecision::Drop);
+            lag.record_seen(lag.current_seq());
+            for i in 0..30 * HEALTHY_SECS {
+                assert_eq!(lag.on_frame(i == 0), FrameDecision::Send);
+                lag.record_seen(lag.current_seq());
+            }
+        }
+        // The same three stalls close together are a link that is too slow.
+        let mut last = FrameDecision::Send;
+        for _ in 0..3 {
+            last = stall(&mut lag);
+            lag.record_seen(lag.current_seq());
+            if last == FrameDecision::Drop {
+                assert_eq!(lag.on_frame(true), FrameDecision::Send);
+                lag.record_seen(lag.current_seq());
+            }
+        }
+        assert_eq!(last, FrameDecision::DowngradeQuality);
+    }
+
+    #[test]
+    fn wf_recorder_args_follow_the_quality_and_monitor() {
+        let has = |args: &[String], flag: &str, value: &str| {
+            args.windows(2).any(|w| w[0] == flag && w[1] == value)
+        };
+        let low = wf_recorder_args(ScreenQuality::Low, Some("eDP-1"));
+        assert!(has(&low, "-p", "aud=1"));
+        assert!(has(&low, "-p", "g=40"));
+        assert!(has(&low, "-p", "b=1500k"));
+        assert!(has(&low, "-F", "scale=960:540"));
+        assert!(has(&low, "-r", "20"));
+        assert!(has(&low, "-o", "eDP-1"));
+
+        let high = wf_recorder_args(ScreenQuality::High, None);
+        assert!(has(&high, "-p", "b=4M"));
+        assert!(has(&high, "-F", "scale=1280:720"));
+        assert!(!high.contains(&"-o".to_string()));
     }
 
     #[test]

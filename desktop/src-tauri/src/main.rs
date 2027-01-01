@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tauri::Emitter;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
@@ -42,6 +43,13 @@ struct MirrorView {
     app: Option<String>,
     low: bool,
     port: u16,
+}
+
+/// Payload of the `mirror-failed` event.
+#[derive(Clone, Serialize)]
+struct MirrorFailed {
+    peer: String,
+    error: String,
 }
 
 struct MirrorSlot {
@@ -198,6 +206,7 @@ async fn list_phone_apps(peer: String) -> Result<Vec<PhoneAppEntry>, String> {
 
 #[tauri::command]
 async fn start_mirror(
+    window: tauri::Window,
     mirrors: tauri::State<'_, MirrorSessions>,
     peer: String,
     app: Option<String>,
@@ -242,13 +251,16 @@ async fn start_mirror(
 
     let active_map = mirrors.active.clone();
     tokio::spawn(async move {
-        tokio::select! {
-            _ = running.child.wait() => {}
-            _ = &mut stop_rx => {}
-        }
+        let ended = tokio::select! {
+            ended = running.wait() => ended,
+            _ = &mut stop_rx => Ok(()),
+        };
         running.cleanup().await;
         if let Ok(mut map) = active_map.lock() {
             map.remove(&id);
+        }
+        if let Err(err) = ended {
+            let _ = window.emit("mirror-failed", MirrorFailed { peer, error: format!("{err:#}") });
         }
     });
 

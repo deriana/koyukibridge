@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { IconName } from "../icons";
 import type { BridgeCaps, Ctx, MirrorView, PhoneAppEntry, SysStats } from "../types";
 import { Btn, Icon, Meter, Offline, PageHead, Status, osName, peerLine, percent, useLoad } from "../ui";
@@ -450,6 +451,15 @@ export function Applications({ ctx }: { ctx: Ctx }) {
     const timer = window.setInterval(() => void mirrors.reload(), 3000);
     return () => window.clearInterval(timer);
   }, [mirrors.reload]);
+
+  // scrcpy can still fail after its window was asked for.
+  useEffect(() => {
+    const off = listen<{ peer: string; error: string }>("mirror-failed", ({ payload }) => {
+      if (payload.peer === peer) setMirrorError(payload.error);
+      void mirrors.reload();
+    });
+    return () => void off.then((stop) => stop());
+  }, [peer, mirrors.reload]);
 
   const openMirror = async (app: PhoneAppEntry | null) => {
     const key = app?.package ?? "__screen__";
