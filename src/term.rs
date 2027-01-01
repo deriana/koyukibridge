@@ -25,6 +25,11 @@ pub enum TermCommand {
         #[serde(default = "default_ssh_port")]
         target_port: u16,
     },
+    AdbCheck,
+    AdbOpen {
+        request_id: String,
+        stream_channel: String,
+    },
 }
 
 fn default_ssh_port() -> u16 {
@@ -56,7 +61,18 @@ pub fn validate_target_port(port: u16) -> Result<u16> {
     Ok(port)
 }
 
-async fn bridge_tcp_and_ws(tcp: TcpStream, ws: IpcWsStream) {
+pub(crate) fn new_stream_channel(prefix: &str) -> (String, String) {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = TERM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let req_id = format!("{prefix}-{}-{ms}-{seq}", std::process::id());
+    let channel = stream_channel_for(&req_id);
+    (req_id, channel)
+}
+
+pub(crate) async fn bridge_tcp_and_ws(tcp: TcpStream, ws: IpcWsStream) {
     let (mut tcp_r, mut tcp_w) = tcp.into_split();
     let (mut ws_tx, mut ws_rx) = ws.split();
 
@@ -126,6 +142,11 @@ pub async fn handle_term_message(
                 .open_stream(from_node_id, &stream_channel, &[])
                 .await?;
             bridge_tcp_and_ws(tcp, ws).await;
+        }
+        TermCommand::AdbCheck | TermCommand::AdbOpen { .. } => {
+            return Err(anyhow!(
+                "adb tunnel commands are only handled by phone peers"
+            ));
         }
     }
     Ok(())

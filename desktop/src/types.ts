@@ -56,6 +56,21 @@ export interface PhotoEntry {
   modified_unix: number;
 }
 
+export interface PhoneAppEntry {
+  package: string;
+  label: string;
+  icon: string;
+}
+
+export interface MirrorView {
+  id: string;
+  peer: string;
+  label: string;
+  app: string | null;
+  low: boolean;
+  port: number;
+}
+
 export interface ClipHistoryEntry {
   text: string;
   ts_ms: number;
@@ -98,6 +113,7 @@ export interface BridgeSettings {
   auto_backup_lan: boolean;
   auto_backup_peer: string | null;
   theme_sync: boolean;
+  scrcpy_dir: string | null;
 }
 
 export type AutomationRule = {

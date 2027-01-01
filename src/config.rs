@@ -17,6 +17,7 @@ pub struct BridgeSettings {
     pub auto_backup_lan: bool,
     pub auto_backup_peer: Option<String>,
     pub theme_sync: bool,
+    pub scrcpy_dir: Option<PathBuf>,
 }
 
 impl Default for BridgeSettings {
@@ -32,6 +33,7 @@ impl Default for BridgeSettings {
             auto_backup_lan: false,
             auto_backup_peer: None,
             theme_sync: true,
+            scrcpy_dir: None,
         }
     }
 }
@@ -88,6 +90,14 @@ pub fn apply_setting_kv(settings: &mut BridgeSettings, key: &str, value: &str) -
             };
         }
         "theme_sync" => settings.theme_sync = parse_bool(value)?,
+        "scrcpy_dir" => {
+            let v = value.trim();
+            settings.scrcpy_dir = if v.is_empty() || v == "none" {
+                None
+            } else {
+                Some(PathBuf::from(v))
+            };
+        }
         other => return Err(anyhow::anyhow!("unknown config key '{other}'")),
     }
     Ok(())

@@ -73,8 +73,17 @@ pub enum AppCommand {
     },
     Launch { alias: String },
     ListApps { request_id: String, reply_channel: String },
+    PhoneApps { request_id: String, reply_channel: String },
     Ring { #[serde(default = "default_ring_secs")] seconds: u32 },
     RingStop,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhoneAppEntry {
+    pub package: String,
+    pub label: String,
+    #[serde(default)]
+    pub icon: String,
 }
 
 fn default_ring_secs() -> u32 {
@@ -462,6 +471,9 @@ pub async fn handle_app_message(
             let _ = ws.close(None).await;
             info!(to = %from_name, request_id = %request_id, count = aliases.len(), "listed apps");
         }
+        AppCommand::PhoneApps { .. } => {
+            return Err(anyhow!("phone_apps is only handled on phone peers"));
+        }
         AppCommand::Ring { seconds } => {
             info!(from = %from_name, node_id = %from_node_id, seconds = seconds, "ringing device");
             ring_local(seconds);
@@ -491,6 +503,34 @@ pub async fn request_app_list(client: &IpcClient, peer_node_id: &str) -> Result<
     let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(10), accept_task)
         .await
         .context("timed out waiting for app list")???;
+    let mut buf = Vec::new();
+    while let Some(frame) = ws.next().await {
+        match frame? {
+            WsMessage::Binary(b) => buf.extend_from_slice(&b),
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+/// Request launcher apps (with 96px PNG base64 icons) from a phone peer.
+pub async fn request_phone_apps(client: &IpcClient, peer_node_id: &str) -> Result<Vec<PhoneAppEntry>> {
+    let request_id = new_app_request_id();
+    let reply_channel = format!("{CHANNEL_APP}.{request_id}");
+    let req = serde_json::to_vec(&AppCommand::PhoneApps {
+        request_id,
+        reply_channel: reply_channel.clone(),
+    })?;
+    let ac = client.clone();
+    let ch = reply_channel.clone();
+    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.send_message(peer_node_id, CHANNEL_APP, req).await?;
+
+    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(20), accept_task)
+        .await
+        .context("timed out waiting for phone apps list")???;
     let mut buf = Vec::new();
     while let Some(frame) = ws.next().await {
         match frame? {

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { IconName } from "../icons";
-import type { BridgeCaps, Ctx, SysStats } from "../types";
+import type { BridgeCaps, Ctx, MirrorView, PhoneAppEntry, SysStats } from "../types";
 import { Btn, Icon, Meter, Offline, PageHead, Status, osName, peerLine, percent, useLoad } from "../ui";
 
 const MEDIA: { action: string; label: string; icon: IconName }[] = [
@@ -425,8 +425,195 @@ export function Monitor({ ctx }: { ctx: Ctx }) {
 }
 
 export function Applications({ ctx }: { ctx: Ctx }) {
-  const apps = useApps(ctx);
+  const caps = useCaps(ctx);
+  const features = caps.data?.features ?? null;
+  const hasPhoneApps = features?.includes("phone_apps") ?? false;
+  const hasAdbTunnel = features?.includes("adb_tunnel") ?? false;
+  const apps = useLoad(
+    ctx.online && !hasPhoneApps,
+    async () => (await invoke<string[]>("list_apps", { peer: ctx.name })).sort(),
+    [ctx.name, hasPhoneApps],
+  );
+  const phoneApps = useLoad(
+    ctx.online && hasPhoneApps,
+    () => invoke<PhoneAppEntry[]>("list_phone_apps", { peer: ctx.name }),
+    [ctx.name, hasPhoneApps],
+  );
+  const mirrors = useLoad(true, () => invoke<MirrorView[]>("list_mirrors"), [ctx.name]);
+  const [query, setQuery] = useState("");
+  const [lowQuality, setLowQuality] = useState(false);
+  const [starting, setStarting] = useState<string | null>(null);
+  const [mirrorError, setMirrorError] = useState<string | null>(null);
   const { name: peer, run } = ctx;
+
+  useEffect(() => {
+    const timer = window.setInterval(() => void mirrors.reload(), 3000);
+    return () => window.clearInterval(timer);
+  }, [mirrors.reload]);
+
+  const openMirror = async (app: PhoneAppEntry | null) => {
+    const key = app?.package ?? "__screen__";
+    setStarting(key);
+    setMirrorError(null);
+    try {
+      await invoke<MirrorView>("start_mirror", {
+        peer,
+        app: app?.package ?? null,
+        label: app?.label ?? null,
+        low: lowQuality,
+      });
+      ctx.notify("ok", app ? `Opening ${app.label} from ${peer}` : `Opening ${peer} screen`);
+      await mirrors.reload();
+    } catch (err) {
+      const msg = String(err);
+      setMirrorError(msg);
+      ctx.notify("err", msg);
+    } finally {
+      setStarting(null);
+    }
+  };
+
+  const stopMirror = async (m: MirrorView) => {
+    if (await run("stop_mirror", { id: m.id }, `Stopped ${m.label}`)) {
+      await mirrors.reload();
+    }
+  };
+
+  const peerMirrors = (mirrors.data ?? []).filter((m) => m.peer === peer);
+  const filteredPhoneApps = (phoneApps.data ?? []).filter((a) => {
+    const q = query.trim().toLowerCase();
+    return !q || a.label.toLowerCase().includes(q) || a.package.toLowerCase().includes(q);
+  });
+
+  if (hasPhoneApps || hasAdbTunnel) {
+    return (
+      <>
+        <PageHead
+          title="Applications & Phone Screen"
+          sub={`Mirror phone screen or open individual phone apps via scrcpy · ${peerLine(ctx)}`}
+        >
+          <select
+            className="field sm"
+            aria-label="Mirror quality"
+            style={{ width: "auto", flex: "none" }}
+            value={lowQuality ? "low" : "auto"}
+            onChange={(e) => setLowQuality(e.target.value === "low")}
+          >
+            <option value="auto">Auto quality</option>
+            <option value="low">Low bandwidth (no audio)</option>
+          </select>
+          <Btn icon="refresh" disabled={!ctx.online || phoneApps.loading} onClick={phoneApps.reload}>
+            Refresh
+          </Btn>
+          <Btn
+            icon="screenshot_monitor"
+            look="primary"
+            disabled={!ctx.online || starting !== null}
+            onClick={() => void openMirror(null)}
+          >
+            {starting === "__screen__" ? "Connecting..." : "Open phone screen"}
+          </Btn>
+        </PageHead>
+
+        {!ctx.online ? (
+          <Offline ctx={ctx} />
+        ) : (
+          <>
+            {mirrorError && (
+              <div className="notice" role="alert">
+                <Icon name="error" />
+                <span>{mirrorError}</span>
+              </div>
+            )}
+
+            {peerMirrors.length > 0 && (
+              <section className="card">
+                <div className="between">
+                  <h2>Active mirror windows</h2>
+                  <span className="sub">{`${peerMirrors.length} running`}</span>
+                </div>
+                <div className="list">
+                  {peerMirrors.map((m) => (
+                    <div className="between" key={m.id}>
+                      <div className="truncate">
+                        <div className="row">
+                          <h3>{m.label}</h3>
+                          {m.low && <span className="badge soft">low</span>}
+                        </div>
+                        <span className="mono sub">{`127.0.0.1:${m.port}${m.app ? ` · ${m.app}` : ""}`}</span>
+                      </div>
+                      <Btn icon="stop" look="md danger" onClick={() => void stopMirror(m)}>
+                        Stop
+                      </Btn>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {hasPhoneApps && (
+              <section className="card">
+                <div className="between" style={{ flexWrap: "wrap" }}>
+                  <h2>Phone apps</h2>
+                  <input
+                    className="field sm"
+                    style={{ maxWidth: 280 }}
+                    aria-label="Search phone apps"
+                    placeholder="Search apps..."
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                  />
+                </div>
+                {filteredPhoneApps.length ? (
+                  <div className="cols cards">
+                    {filteredPhoneApps.map((app) => (
+                      <button
+                        key={app.package}
+                        type="button"
+                        className="tile"
+                        style={{ textAlign: "left", cursor: "pointer" }}
+                        disabled={starting !== null}
+                        onClick={() => void openMirror(app)}
+                      >
+                        <div className="row nowrap" style={{ gap: 12 }}>
+                          {app.icon ? (
+                            <img
+                              src={`data:image/png;base64,${app.icon}`}
+                              alt=""
+                              width={36}
+                              height={36}
+                              style={{ borderRadius: 8, flexShrink: 0 }}
+                            />
+                          ) : (
+                            <span className="icon-box">
+                              <Icon name="apps" size={20} />
+                            </span>
+                          )}
+                          <div className="truncate">
+                            <div style={{ fontWeight: 600 }} className="truncate">
+                              {starting === app.package ? `Opening ${app.label}...` : app.label}
+                            </div>
+                            <div className="mono sub truncate">{app.package}</div>
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <Status
+                    load={phoneApps}
+                    what="phone apps"
+                    empty={query ? `No apps matching "${query}".` : `No launcher apps reported by ${peer}.`}
+                  />
+                )}
+              </section>
+            )}
+          </>
+        )}
+      </>
+    );
+  }
+
   return (
     <>
       <PageHead title="Applications" sub={`Only aliases from bridge-apps.json on the peer can be started · ${peerLine(ctx)}`}>

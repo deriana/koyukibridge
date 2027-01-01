@@ -220,16 +220,16 @@ function Switch({ ctx, settings, flag, label, text }: { ctx: Ctx; settings: Brid
   );
 }
 
-function FolderField({ ctx, value, setting, label }: { ctx: Ctx; value: string; setting: "drop_dir" | "backup_dir"; label: string }) {
+function FolderField({ ctx, value, setting, label }: { ctx: Ctx; value: string; setting: "drop_dir" | "backup_dir" | "scrcpy_dir"; label: string }) {
   const choose = async () => {
-    const picked = await open({ directory: true, multiple: false, defaultPath: value });
+    const picked = await open({ directory: true, multiple: false, defaultPath: value || undefined });
     if (typeof picked === "string") ctx.saveSetting(setting, picked);
   };
   return (
     <label className="field-label">
       {`${label} (${setting})`}
       <div className="row nowrap">
-        <input className="field mono" readOnly value={value} title={value} />
+        <input className="field mono" readOnly value={value} placeholder="PATH (auto)" title={value} />
         <Btn onClick={choose}>Change</Btn>
       </div>
     </label>
@@ -289,6 +289,7 @@ export function Settings({ ctx }: { ctx: Ctx }) {
               </label>
               <FolderField ctx={ctx} value={settings.drop_dir} setting="drop_dir" label="Drop folder" />
               <FolderField ctx={ctx} value={settings.backup_dir} setting="backup_dir" label="Photo backup folder" />
+              <FolderField ctx={ctx} value={settings.scrcpy_dir ?? ""} setting="scrcpy_dir" label="scrcpy & adb folder" />
             </div>
           </section>
 

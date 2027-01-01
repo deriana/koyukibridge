@@ -1,0 +1,457 @@
+//! Phone screen and single-app mirroring on PC/laptop via `scrcpy` over an ADB tunnel
+//! multiplexed through `koyuki.term` (`127.0.0.1:<port>` ↔ Koyuki ByteStream ↔ phone `adbd`).
+
+use crate::confirm::send_confirmed;
+use crate::term::{CHANNEL_TERM, TermCommand, bridge_tcp_and_ws, new_stream_channel};
+use anyhow::{Context, Result, anyhow};
+use koyuki_ipc::IpcClient;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::process::{Child, Command};
+use tokio::task::AbortHandle;
+use tracing::{info, warn};
+
+/// Ports 5554..=5585 are scanned by ADB as emulators (causing duplicate devices);
+/// ports 27183..=27199 are used by scrcpy itself.
+pub fn is_reserved_adb_or_scrcpy_port(port: u16) -> bool {
+    (5554..=5585).contains(&port) || (27183..=27199).contains(&port)
+}
+
+/// Bind an ephemeral `127.0.0.1` port outside the ADB emulator and scrcpy reserved ranges.
+pub async fn bind_safe_adb_port() -> Result<(TcpListener, u16)> {
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .context("failed to bind local loopback port for ADB tunnel")?;
+        let port = listener.local_addr()?.port();
+        if !is_reserved_adb_or_scrcpy_port(port) {
+            return Ok((listener, port));
+        }
+        held.push(listener);
+    }
+    Err(anyhow!("could not allocate a local port outside ADB/scrcpy reserved ranges"))
+}
+
+/// Validate an Android package name before passing it to `scrcpy --start-app`.
+/// Rejects `+`, `?`, spaces, and any non-identifier characters.
+pub fn validate_package_name(pkg: &str) -> Result<&str> {
+    let trimmed = pkg.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err(anyhow!("invalid Android package name '{trimmed}'"));
+    }
+    if !trimmed.contains('.')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+    {
+        return Err(anyhow!("invalid Android package name '{trimmed}'"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return Err(anyhow!(
+            "package name '{trimmed}' contains disallowed characters"
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Build the `scrcpy` argument list (v5.2 compatible) for full-screen or single-app mode.
+pub fn build_scrcpy_args(
+    serial: &str,
+    window_title: &str,
+    app_package: Option<&str>,
+    low: bool,
+) -> Result<Vec<String>> {
+    let mut args = vec![
+        "-s".to_string(),
+        serial.to_string(),
+        "--window-title".to_string(),
+        window_title.to_string(),
+    ];
+    if let Some(pkg) = app_package {
+        let clean = validate_package_name(pkg)?;
+        args.extend([
+            "--new-display=1280x960/160".to_string(),
+            "--flex-display".to_string(),
+            "--keep-active".to_string(),
+            "--display-ime-policy=local".to_string(),
+            format!("--start-app={clean}"),
+        ]);
+    }
+    if low {
+        args.extend([
+            "--max-size=1024".to_string(),
+            "--max-fps=30".to_string(),
+            "--video-bit-rate=2M".to_string(),
+            "--no-audio".to_string(),
+        ]);
+    }
+    Ok(args)
+}
+
+fn install_hint(tool: &str) -> String {
+    #[cfg(target_os = "windows")]
+    let cmd = "winget install --exact Genymobile.scrcpy";
+    #[cfg(target_os = "linux")]
+    let cmd = "sudo pacman -S scrcpy";
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let cmd = "install scrcpy (which includes adb)";
+
+    format!(
+        "`{tool}` not found in PATH or `scrcpy_dir`. Install it with `{cmd}` or set `scrcpy_dir` in bridge.toml."
+    )
+}
+
+/// Find `adb` or `scrcpy`, checking `scrcpy_dir` first and then `PATH`.
+pub fn resolve_tool(tool: &str, scrcpy_dir: Option<&Path>) -> Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let filename = format!("{tool}.exe");
+    #[cfg(not(target_os = "windows"))]
+    let filename = tool.to_string();
+
+    if let Some(dir) = scrcpy_dir {
+        let candidate = dir.join(&filename);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(&filename);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(anyhow!("{}", install_hint(tool)))
+}
+
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
+/// Start the local ADB daemon with detached/null stdio so Windows never stalls on inherited pipes.
+async fn ensure_adb_server(adb: &Path) -> Result<()> {
+    let mut cmd = Command::new(adb);
+    cmd.arg("start-server")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    apply_no_window(&mut cmd);
+    let status = tokio::time::timeout(Duration::from_secs(10), cmd.status())
+        .await
+        .context("timed out starting local adb server")?
+        .context("failed to run `adb start-server`")?;
+    if !status.success() {
+        return Err(anyhow!("`adb start-server` exited with {status}"));
+    }
+    Ok(())
+}
+
+async fn run_adb_output(adb: &Path, args: &[&str], timeout: Duration) -> Result<String> {
+    let mut cmd = Command::new(adb);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+    let out = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .with_context(|| format!("`adb {}` timed out", args.join(" ")))?
+        .with_context(|| format!("failed to run `adb {}`", args.join(" ")))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(err.trim());
+    }
+    Ok(text.trim().to_string())
+}
+
+/// Connect ADB to `127.0.0.1:<port>` and verify `adb get-state` reports `device`.
+async fn adb_connect_and_wait(adb: &Path, serial: &str) -> Result<()> {
+    let reply = run_adb_output(adb, &["connect", serial], Duration::from_secs(10)).await?;
+    let lower = reply.to_ascii_lowercase();
+    if lower.contains("unable to connect")
+        || lower.contains("cannot connect")
+        || lower.contains("failed to connect")
+        || lower.contains("refused")
+    {
+        return Err(anyhow!(
+            "ADB could not connect to the phone tunnel ({reply}). After a phone restart, plug in USB and run `adb tcpip 5555`."
+        ));
+    }
+
+    let mut last_state = String::new();
+    for _ in 0..20 {
+        let state = run_adb_output(adb, &["-s", serial, "get-state"], Duration::from_secs(5))
+            .await
+            .unwrap_or_default();
+        let trimmed = state.trim();
+        if trimmed == "device" {
+            return Ok(());
+        }
+        let lower_state = trimmed.to_ascii_lowercase();
+        if lower_state.contains("unauthorized") {
+            return Err(anyhow!(
+                "Phone USB debugging is unauthorized. Tap 'Allow' on the USB debugging prompt on your phone, then try again."
+            ));
+        }
+        last_state = trimmed.to_string();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    Err(anyhow!(
+        "Phone did not reach ADB 'device' state (last status: '{}'). Verify USB debugging and `adb tcpip 5555` on the phone.",
+        if last_state.is_empty() { "offline" } else { &last_state }
+    ))
+}
+
+pub async fn adb_disconnect(adb: &Path, serial: &str) {
+    let _ = run_adb_output(adb, &["disconnect", serial], Duration::from_secs(5)).await;
+}
+
+/// Ask the phone peer to verify that the mirror toggle is enabled and local adbd is reachable.
+pub async fn check_phone_adb(client: &IpcClient, peer_node_id: &str) -> Result<()> {
+    send_confirmed(client, peer_node_id, CHANNEL_TERM, &TermCommand::AdbCheck).await
+}
+
+/// Spawn a local loopback TCP listener forwarding each ADB connection over `koyuki.term.*`.
+pub fn spawn_adb_tunnel_proxy(
+    client: IpcClient,
+    peer_node_id: String,
+    listener: TcpListener,
+) -> AbortHandle {
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _addr)) = listener.accept().await else {
+                break;
+            };
+            let _ = tcp.set_nodelay(true);
+            let (request_id, stream_channel) = new_stream_channel("adb");
+            let client_c = client.clone();
+            let peer_c = peer_node_id.clone();
+
+            tokio::spawn(async move {
+                let Ok(req) = serde_json::to_vec(&TermCommand::AdbOpen {
+                    request_id,
+                    stream_channel: stream_channel.clone(),
+                }) else {
+                    return;
+                };
+                let ac = client_c.clone();
+                let ch = stream_channel.clone();
+                let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                if let Err(err) = client_c.send_message(&peer_c, CHANNEL_TERM, req).await {
+                    warn!("adb_open send failed: {err:#}");
+                    accept_task.abort();
+                    return;
+                }
+                match tokio::time::timeout(Duration::from_secs(10), accept_task).await {
+                    Ok(Ok(Ok((_notice, ws)))) => {
+                        bridge_tcp_and_ws(tcp, ws).await;
+                    }
+                    Ok(Ok(Err(err))) => warn!("ADB tunnel accept failed: {err:#}"),
+                    _ => warn!("ADB tunnel timed out waiting for phone"),
+                }
+            });
+        }
+    });
+    task.abort_handle()
+}
+
+/// Active scrcpy mirror process + its local ADB tunnel.
+pub struct RunningMirror {
+    pub serial: String,
+    pub port: u16,
+    pub adb_path: PathBuf,
+    pub tunnel: AbortHandle,
+    pub child: Child,
+}
+
+impl RunningMirror {
+    pub async fn cleanup(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        self.tunnel.abort();
+        adb_disconnect(&self.adb_path, &self.serial).await;
+    }
+}
+
+/// Full startup sequence: verify tools & phone readiness → open loopback ADB tunnel →
+/// connect ADB → launch `scrcpy`. Caller owns cleanup via [`RunningMirror::cleanup`].
+pub async fn start_mirror_session(
+    client: &IpcClient,
+    peer_node_id: &str,
+    peer_name: &str,
+    peer_path: &str,
+    app_package: Option<&str>,
+    app_label: Option<&str>,
+    force_low: bool,
+) -> Result<RunningMirror> {
+    if let Some(pkg) = app_package {
+        validate_package_name(pkg)?;
+    }
+
+    let settings = crate::config::load_settings();
+    let scrcpy_dir = settings.scrcpy_dir.as_deref();
+    let adb_path = resolve_tool("adb", scrcpy_dir)?;
+    let scrcpy_path = resolve_tool("scrcpy", scrcpy_dir)?;
+
+    check_phone_adb(client, peer_node_id).await?;
+
+    let (listener, port) = bind_safe_adb_port().await?;
+    let serial = format!("127.0.0.1:{port}");
+    let tunnel = spawn_adb_tunnel_proxy(client.clone(), peer_node_id.to_string(), listener);
+
+    if let Err(err) = ensure_adb_server(&adb_path).await {
+        tunnel.abort();
+        return Err(err);
+    }
+    if let Err(err) = adb_connect_and_wait(&adb_path, &serial).await {
+        tunnel.abort();
+        adb_disconnect(&adb_path, &serial).await;
+        return Err(err);
+    }
+
+    let low = force_low || peer_path == "relay";
+    let title = match app_label.or(app_package) {
+        Some(lbl) => format!("{lbl} · {peer_name}"),
+        None => format!("{peer_name} · Koyuki"),
+    };
+    let args = build_scrcpy_args(&serial, &title, app_package, low)?;
+
+    info!(
+        peer = %peer_name,
+        port = port,
+        low = low,
+        has_app = app_package.is_some(),
+        "launching scrcpy mirror"
+    );
+
+    let mut cmd = Command::new(&scrcpy_path);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_no_window(&mut cmd);
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            tunnel.abort();
+            adb_disconnect(&adb_path, &serial).await;
+            return Err(anyhow!("failed to launch scrcpy: {err}"));
+        }
+    };
+
+    Ok(RunningMirror {
+        serial,
+        port,
+        adb_path,
+        tunnel,
+        child,
+    })
+}
+
+/// Run a foreground CLI mirror session until the `scrcpy` window closes, then clean up ADB + tunnel.
+pub async fn run_mirror_cli(
+    client: &IpcClient,
+    peer_node_id: &str,
+    peer_name: &str,
+    peer_path: &str,
+    app_package: Option<&str>,
+    force_low: bool,
+) -> Result<()> {
+    let mut session = start_mirror_session(
+        client,
+        peer_node_id,
+        peer_name,
+        peer_path,
+        app_package,
+        None,
+        force_low,
+    )
+    .await?;
+
+    let status = session.child.wait().await;
+    session.tunnel.abort();
+    adb_disconnect(&session.adb_path, &session.serial).await;
+
+    let exit = status.context("failed waiting for scrcpy process")?;
+    if !exit.success() {
+        return Err(anyhow!("scrcpy exited with {exit}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_ports_cover_adb_and_scrcpy_ranges() {
+        assert!(is_reserved_adb_or_scrcpy_port(5554));
+        assert!(is_reserved_adb_or_scrcpy_port(5555));
+        assert!(is_reserved_adb_or_scrcpy_port(5585));
+        assert!(!is_reserved_adb_or_scrcpy_port(5553));
+        assert!(!is_reserved_adb_or_scrcpy_port(5586));
+
+        assert!(is_reserved_adb_or_scrcpy_port(27183));
+        assert!(is_reserved_adb_or_scrcpy_port(27199));
+        assert!(!is_reserved_adb_or_scrcpy_port(27182));
+        assert!(!is_reserved_adb_or_scrcpy_port(27200));
+    }
+
+    #[test]
+    fn validate_package_name_blocks_scrcpy_prefixes_and_invalid_chars() {
+        assert_eq!(validate_package_name("com.whatsapp").unwrap(), "com.whatsapp");
+        assert_eq!(
+            validate_package_name("org.telegram.messenger_1").unwrap(),
+            "org.telegram.messenger_1"
+        );
+        assert!(validate_package_name("+com.whatsapp").is_err());
+        assert!(validate_package_name("?com.whatsapp").is_err());
+        assert!(validate_package_name("com.bad app").is_err());
+        assert!(validate_package_name("singleword").is_err());
+        assert!(validate_package_name("com..whatsapp").is_err());
+        assert!(validate_package_name(".com.whatsapp").is_err());
+    }
+
+    #[test]
+    fn build_scrcpy_args_handles_full_app_and_low_modes() {
+        let full = build_scrcpy_args("127.0.0.1:41000", "HP", None, false).unwrap();
+        assert_eq!(full, vec!["-s", "127.0.0.1:41000", "--window-title", "HP"]);
+
+        let app_low = build_scrcpy_args("127.0.0.1:41000", "WA", Some("com.whatsapp"), true).unwrap();
+        assert!(app_low.contains(&"--new-display=1280x960/160".to_string()));
+        assert!(app_low.contains(&"--start-app=com.whatsapp".to_string()));
+        assert!(app_low.contains(&"--max-size=1024".to_string()));
+        assert!(app_low.contains(&"--no-audio".to_string()));
+
+        assert!(build_scrcpy_args("127.0.0.1:41000", "Bad", Some("+com.whatsapp"), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn bind_safe_adb_port_avoids_reserved_ranges() {
+        let (_listener, port) = bind_safe_adb_port().await.unwrap();
+        assert!(!is_reserved_adb_or_scrcpy_port(port));
+        assert!(port > 0);
+    }
+}

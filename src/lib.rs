@@ -4,6 +4,7 @@ pub mod config;
 pub mod confirm;
 pub mod fs;
 pub mod ipc;
+pub mod mirror;
 pub mod notif;
 pub mod photo;
 pub mod remote;
@@ -13,7 +14,10 @@ pub mod theme;
 pub mod term;
 
 use anyhow::Result;
-use app::{AppCommand, CHANNEL_APP, handle_app_message, request_app_list, validate_http_url};
+use app::{
+    AppCommand, CHANNEL_APP, PhoneAppEntry, handle_app_message, request_app_list,
+    request_phone_apps, validate_http_url,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clip::{CHANNEL_CLIP, LoopGuard, apply_incoming_clip, parse_incoming_clip, run_clipboard_watcher};
@@ -354,6 +358,52 @@ pub async fn list_remote_apps_checked(client: &IpcClient, peer: &str) -> Result<
     request_app_list(client, &target.record.node_id).await
 }
 
+pub async fn list_phone_apps_checked(
+    client: &IpcClient,
+    peer: &str,
+) -> Result<Vec<PhoneAppEntry>> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_phone_apps(client, &target.record.node_id).await
+}
+
+pub async fn mirror_phone_cli_checked(
+    client: &IpcClient,
+    peer: &str,
+    app: Option<String>,
+    low: bool,
+) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    mirror::run_mirror_cli(
+        client,
+        &target.record.node_id,
+        &target.record.name,
+        &target.presence.path,
+        app.as_deref(),
+        low,
+    )
+    .await
+}
+
+pub async fn start_mirror_checked(
+    client: &IpcClient,
+    peer: &str,
+    app: Option<String>,
+    label: Option<String>,
+    low: bool,
+) -> Result<mirror::RunningMirror> {
+    let target = ensure_peer_online(client, peer).await?;
+    mirror::start_mirror_session(
+        client,
+        &target.record.node_id,
+        &target.record.name,
+        &target.presence.path,
+        app.as_deref(),
+        label.as_deref(),
+        low,
+    )
+    .await
+}
+
 pub async fn send_media_checked(
     client: &IpcClient,
     peer: &str,
@@ -666,7 +716,9 @@ async fn run_session(
                             CHANNEL_TERM => {
                                 let term_client = client.clone();
                                 tokio::spawn(async move {
-                                    if let Err(err) = handle_term_message(&term_client, &from_node_id, &from_name, &raw).await {
+                                    let res = handle_term_message(&term_client, &from_node_id, &from_name, &raw).await;
+                                    confirm::reply(&term_client, &from_node_id, &raw, &res).await;
+                                    if let Err(err) = res {
                                         warn!("term request from '{from_name}' ({from_node_id}) failed: {err:#}");
                                     }
                                 });
@@ -1116,6 +1168,55 @@ mod tests {
         );
 
         serving.abort();
+        phone.stop().await;
+        pc.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phone_mirror_adb_check_and_apps_e2e() {
+        let (root, pc, phone) = pair("phone-mirror").await;
+        let stop = run_bridge(&pc, root.join("in")).await;
+
+        // PC bridge must reject incoming adb_check commands.
+        let rejected = mirror::check_phone_adb(&phone.client, "phone-mirror-receiver").await;
+        assert!(rejected.unwrap_err().to_string().contains("phone peers"));
+
+        // Simulate phone answering adb_check and phone_apps.
+        let mut messages = phone.node.subscribe_messages();
+        let node = phone.node.clone();
+        let serving = tokio::spawn(async move {
+            while let Ok(msg) = messages.recv().await {
+                let req: serde_json::Value = serde_json::from_slice(&msg.payload).unwrap();
+                let (channel, body): (String, String) = match req["type"].as_str().unwrap() {
+                    "adb_check" => (
+                        req["ack_channel"].as_str().unwrap().into(),
+                        r#"{"error":null}"#.into(),
+                    ),
+                    "phone_apps" => (
+                        req["reply_channel"].as_str().unwrap().into(),
+                        r#"[{"package":"com.whatsapp","label":"WhatsApp","icon":"iVBORw0K"}]"#.into(),
+                    ),
+                    other => panic!("unexpected mirror request {other}"),
+                };
+                let mut stream =
+                    node.open_byte_stream(&msg.from_node_id, &channel, Vec::new()).await.unwrap();
+                stream.send.write_all(body.as_bytes()).await.unwrap();
+                stream.send.finish().unwrap();
+                while let Ok(Some(_)) = stream.recv.read(&mut [0; 64]).await {}
+            }
+        });
+
+        let peer = "phone-mirror-sender";
+        let target = ensure_peer_online(&pc.client, peer).await.unwrap();
+        mirror::check_phone_adb(&pc.client, &target.record.node_id).await.unwrap();
+        let apps = list_phone_apps_checked(&pc.client, peer).await.unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].package, "com.whatsapp");
+        assert_eq!(apps[0].label, "WhatsApp");
+
+        serving.abort();
+        let _ = stop.send(true);
         phone.stop().await;
         pc.stop().await;
         let _ = std::fs::remove_dir_all(&root);

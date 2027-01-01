@@ -12,12 +12,12 @@ use koyukibridge::sys::{PowerAction, send_wol};
 use koyukibridge::{
     backup_photo_checked, drop_file_checked, fs_delete_checked, fs_mkdir_checked,
     fs_rename_checked, list_remote_apps_checked, list_remote_fs_checked,
-    list_remote_photos_checked, peek_screen_checked, pull_remote_fs_checked,
-    pull_remote_photo_checked, request_caps_checked, request_screenshot_checked,
-    request_sys_stats_checked, run_standalone_daemon, send_input_checked, send_launch_checked,
-    send_media_checked, send_notify_checked, send_open_url_checked, send_power_checked,
-    send_ring_checked, send_ring_stop_checked, send_wol_checked, ssh_checked, ssh_proxy_checked,
-    ssh_stdio_checked,
+    list_remote_photos_checked, mirror_phone_cli_checked, peek_screen_checked,
+    pull_remote_fs_checked, pull_remote_photo_checked, request_caps_checked,
+    request_screenshot_checked, request_sys_stats_checked, run_standalone_daemon,
+    send_input_checked, send_launch_checked, send_media_checked, send_notify_checked,
+    send_open_url_checked, send_power_checked, send_ring_checked, send_ring_stop_checked,
+    send_wol_checked, ssh_checked, ssh_proxy_checked, ssh_stdio_checked,
 };
 use std::path::PathBuf;
 use tracing::info;
@@ -210,6 +210,14 @@ enum Command {
     BackupPhoto { peer: String, file: PathBuf },
     /// Open an interactive SSH session to an online peer in one command (`koyuki.term`).
     Ssh { peer: String, user: Option<String> },
+    /// Mirror a paired phone's screen or launch one phone app in its own window via scrcpy (`koyuki.term`).
+    Mirror {
+        peer: String,
+        #[arg(long)]
+        app: Option<String>,
+        #[arg(long)]
+        low: bool,
+    },
     /// Bridge stdin/stdout to a peer's port 22 (for OpenSSH `ProxyCommand`).
     SshStdio { peer: String },
     /// Start a local TCP proxy tunneled over `koyuki.term` to a peer's `127.0.0.1:22`.
@@ -464,6 +472,10 @@ async fn main() -> Result<()> {
         Command::Ssh { peer, user } => {
             let client = build_ipc_client()?;
             ssh_checked(&client, &peer, user.as_deref()).await
+        }
+        Command::Mirror { peer, app, low } => {
+            let client = build_ipc_client()?;
+            mirror_phone_cli_checked(&client, &peer, app, low).await
         }
         Command::SshStdio { peer } => {
             let client = build_ipc_client()?;

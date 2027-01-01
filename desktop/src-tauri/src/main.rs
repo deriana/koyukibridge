@@ -3,6 +3,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use koyuki_ipc::PeerView;
+use koyukibridge::app::PhoneAppEntry;
 use koyukibridge::clip::{
     ClipHistoryEntry, clear_history_at, default_history_path, delete_history_item_at, load_history,
     pin_history_item_at,
@@ -20,15 +21,39 @@ use koyukibridge::photo::PhotoEntry;
 use koyukibridge::remote::MediaAction;
 use koyukibridge::rules::{AutomationRule, default_rules_path, load_rules_from, set_rule_enabled_at};
 use koyukibridge::sys::{BridgeCaps, PowerAction, SysStats};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 /// Running SSH proxies by peer name.
 #[derive(Default)]
 struct SshProxies(Mutex<HashMap<String, (u16, AbortHandle)>>);
+
+#[derive(Clone, Serialize)]
+struct MirrorView {
+    id: String,
+    peer: String,
+    label: String,
+    app: Option<String>,
+    low: bool,
+    port: u16,
+}
+
+struct MirrorSlot {
+    view: MirrorView,
+    stop_tx: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+struct MirrorSessions {
+    next_id: AtomicU64,
+    active: Arc<Mutex<HashMap<String, MirrorSlot>>>,
+}
 
 fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -161,6 +186,91 @@ async fn list_apps(peer: String) -> Result<Vec<String>, String> {
     koyukibridge::list_remote_apps_checked(&client, &peer)
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+async fn list_phone_apps(peer: String) -> Result<Vec<PhoneAppEntry>, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::list_phone_apps_checked(&client, &peer)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn start_mirror(
+    mirrors: tauri::State<'_, MirrorSessions>,
+    peer: String,
+    app: Option<String>,
+    label: Option<String>,
+    low: bool,
+) -> Result<MirrorView, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    let mut running = koyukibridge::start_mirror_checked(
+        &client,
+        &peer,
+        app.clone(),
+        label.clone(),
+        low,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))?;
+
+    let id = format!(
+        "m-{}",
+        mirrors.next_id.fetch_add(1, Ordering::Relaxed) + 1
+    );
+    let view = MirrorView {
+        id: id.clone(),
+        peer: peer.clone(),
+        label: label.or_else(|| app.clone()).unwrap_or_else(|| format!("{peer} screen")),
+        app,
+        low,
+        port: running.port,
+    };
+
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    {
+        let mut map = mirrors.active.lock().map_err(err_str)?;
+        map.insert(
+            id.clone(),
+            MirrorSlot {
+                view: view.clone(),
+                stop_tx: Some(stop_tx),
+            },
+        );
+    }
+
+    let active_map = mirrors.active.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = running.child.wait() => {}
+            _ = &mut stop_rx => {}
+        }
+        running.cleanup().await;
+        if let Ok(mut map) = active_map.lock() {
+            map.remove(&id);
+        }
+    });
+
+    Ok(view)
+}
+
+#[tauri::command]
+fn stop_mirror(mirrors: tauri::State<'_, MirrorSessions>, id: String) {
+    if let Ok(mut map) = mirrors.active.lock()
+        && let Some(mut slot) = map.remove(&id)
+        && let Some(tx) = slot.stop_tx.take()
+    {
+        let _ = tx.send(());
+    }
+}
+
+#[tauri::command]
+fn list_mirrors(mirrors: tauri::State<'_, MirrorSessions>) -> Vec<MirrorView> {
+    let Ok(map) = mirrors.active.lock() else {
+        return Vec::new();
+    };
+    map.values().map(|s| s.view.clone()).collect()
 }
 
 #[tauri::command]
@@ -374,6 +484,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(SshProxies::default())
+        .manage(MirrorSessions::default())
         .invoke_handler(tauri::generate_handler![
             list_peers,
             get_sys_stats,
@@ -389,6 +500,10 @@ fn main() {
             send_power,
             open_url,
             list_apps,
+            list_phone_apps,
+            start_mirror,
+            stop_mirror,
+            list_mirrors,
             launch_app,
             ring_peer,
             ring_stop,
