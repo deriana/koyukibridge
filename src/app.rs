@@ -150,21 +150,28 @@ pub fn notify_local(title: &str, body: &str) {
 
     #[cfg(target_os = "windows")]
     {
-        let title_esc = t.replace('\'', "''");
-        let body_esc = b.replace('\'', "''");
+        let xml_esc = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&apos;")
+        };
+        let title_xml = xml_esc(&t).replace('\'', "''");
+        let body_xml = xml_esc(&b).replace('\'', "''");
         let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
-             $n=New-Object System.Windows.Forms.NotifyIcon; \
-             $n.Icon=[System.Drawing.SystemIcons]::Information; \
-             $n.Visible=$true; \
-             $n.ShowBalloonTip(4000,'{title_esc}','{body_esc}',[System.Windows.Forms.ToolTipIcon]::Info); \
-             Start-Sleep -Seconds 5; $n.Dispose()"
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+             [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
+             $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+             $xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{title_xml}</text><text>{body_xml}</text></binding></visual></toast>'); \
+             $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)"
         );
         if let Err(err) = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
             .spawn()
         {
-            warn!("Windows notification unavailable: {err}");
+            warn!("Windows toast notification unavailable: {err}");
         }
     }
 }
