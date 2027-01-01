@@ -2,21 +2,34 @@ pub mod app;
 pub mod clip;
 pub mod fs;
 pub mod ipc;
+pub mod photo;
 pub mod remote;
 pub mod sys;
+pub mod term;
 
 use anyhow::Result;
 use app::{AppCommand, CHANNEL_APP, handle_app_message, validate_http_url};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clip::{CHANNEL_CLIP, LoopGuard, apply_incoming_clip, parse_incoming_clip, run_clipboard_watcher};
-use fs::{CHANNEL_FS, default_drop_dir, receive_drop_stream, send_drop_file};
+use fs::{
+    CHANNEL_FS, FsEntry, default_drop_dir, handle_fs_message, receive_drop_stream, request_fs_list,
+    request_fs_pull, send_drop_file,
+};
 use ipc::{Backoff, build_ipc_client};
 use koyuki_ipc::{IpcClient, IpcEvent};
-use remote::{CHANNEL_REMOTE, MediaAction, RemoteCommand, handle_remote_message, request_screenshot};
+use photo::{
+    CHANNEL_PHOTO, PhotoEntry, default_backup_dir, handle_photo_message, receive_photo_backup,
+    request_photo_list, send_photo_backup,
+};
+use remote::{
+    CHANNEL_REMOTE, MediaAction, RemoteCommand, handle_remote_message, request_screen_peek,
+    request_screenshot,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use sys::{CHANNEL_SYS, PowerAction, SysCommand, SysStats, handle_sys_message, request_sys_stats};
+use term::{CHANNEL_TERM, handle_term_message, run_ssh_proxy};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
@@ -252,6 +265,65 @@ pub async fn send_media_checked(
         .await
 }
 
+pub async fn send_launch_checked(client: &IpcClient, peer: &str, alias: &str) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let payload = serde_json::to_vec(&AppCommand::Launch {
+        alias: alias.to_string(),
+    })?;
+    client
+        .send_message(&target.record.node_id, CHANNEL_APP, payload)
+        .await
+}
+
+pub async fn list_remote_fs_checked(
+    client: &IpcClient,
+    peer: &str,
+    path: Option<String>,
+) -> Result<Vec<FsEntry>> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_fs_list(client, &target.record.node_id, path).await
+}
+
+pub async fn pull_remote_fs_checked(
+    client: &IpcClient,
+    peer: &str,
+    remote_path: &str,
+    out_path: &Path,
+) -> Result<u64> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_fs_pull(client, &target.record.node_id, remote_path, out_path).await
+}
+
+pub async fn peek_screen_checked(
+    client: &IpcClient,
+    peer: &str,
+    frames: u32,
+    interval_ms: u64,
+    out_dir: &Path,
+) -> Result<u32> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_screen_peek(client, &target.record.node_id, frames, interval_ms, out_dir).await
+}
+
+pub async fn list_remote_photos_checked(
+    client: &IpcClient,
+    peer: &str,
+    limit: usize,
+) -> Result<Vec<PhotoEntry>> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_photo_list(client, &target.record.node_id, limit).await
+}
+
+pub async fn backup_photo_checked(client: &IpcClient, peer: &str, file: &Path) -> Result<u64> {
+    let target = ensure_peer_online(client, peer).await?;
+    send_photo_backup(client, &target.record.node_id, file).await
+}
+
+pub async fn ssh_proxy_checked(client: &IpcClient, peer: &str, local_port: u16) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    run_ssh_proxy(client, &target.record.node_id, local_port).await
+}
+
 async fn sleep_or_shutdown(dur: std::time::Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(dur) => false,
@@ -268,7 +340,15 @@ async fn run_session(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut events = client
-        .subscribe_events(&[CHANNEL_CLIP, CHANNEL_REMOTE, CHANNEL_SYS, CHANNEL_APP])
+        .subscribe_events(&[
+            CHANNEL_CLIP,
+            CHANNEL_REMOTE,
+            CHANNEL_SYS,
+            CHANNEL_APP,
+            CHANNEL_FS,
+            CHANNEL_PHOTO,
+            CHANNEL_TERM,
+        ])
         .await?;
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -284,7 +364,7 @@ async fn run_session(
 
     // Sequential accept loop avoids unregister_stream_channel races in koyukid.
     let fs_client = client.clone();
-    let mut fs_stop = stop_rx;
+    let mut fs_stop = stop_rx.clone();
     let fs_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -298,6 +378,30 @@ async fn run_session(
                         }
                         Err(err) => {
                             warn!("fs accept_stream ended: {err:#}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let photo_client = client.clone();
+    let backup_dir = default_backup_dir();
+    let mut photo_stop = stop_rx;
+    let photo_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = photo_stop.changed() => break,
+                res = photo_client.accept_stream(CHANNEL_PHOTO) => {
+                    match res {
+                        Ok((notice, ws)) => {
+                            if let Err(err) = receive_photo_backup(notice, ws, &backup_dir).await {
+                                error!("photo backup receive failed: {err:#}");
+                            }
+                        }
+                        Err(err) => {
+                            warn!("photo accept_stream ended: {err:#}");
                             break;
                         }
                     }
@@ -357,6 +461,30 @@ async fn run_session(
                                 }
                             });
                         }
+                        CHANNEL_FS => {
+                            let fs_client = client.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_fs_message(&fs_client, &from_node_id, &from_name, &raw).await {
+                                    warn!("fs request from '{from_name}' ({from_node_id}) failed: {err:#}");
+                                }
+                            });
+                        }
+                        CHANNEL_PHOTO => {
+                            let photo_client = client.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_photo_message(&photo_client, &from_node_id, &from_name, &raw).await {
+                                    warn!("photo request from '{from_name}' ({from_node_id}) failed: {err:#}");
+                                }
+                            });
+                        }
+                        CHANNEL_TERM => {
+                            let term_client = client.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_term_message(&term_client, &from_node_id, &from_name, &raw).await {
+                                    warn!("term request from '{from_name}' ({from_node_id}) failed: {err:#}");
+                                }
+                            });
+                        }
                         _ => {}
                     }
                 }
@@ -366,5 +494,6 @@ async fn run_session(
 
     let _ = stop_tx.send(true);
     fs_task.abort();
+    photo_task.abort();
     Ok(())
 }
