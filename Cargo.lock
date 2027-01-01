@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "koyukibridge"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1876,6 +1876,7 @@ dependencies = [
  "futures-util",
  "koyuki-core",
  "koyuki-ipc",
+ "png",
  "serde",
  "serde_json",
  "tokio",
