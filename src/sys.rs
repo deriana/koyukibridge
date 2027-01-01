@@ -20,6 +20,7 @@ fn default_sys_channel() -> String {
 #[serde(rename_all = "snake_case")]
 pub enum PowerAction {
     Lock,
+    Unlock,
     Sleep,
     Reboot,
 }
@@ -109,6 +110,11 @@ pub fn execute_power_action(action: PowerAction) -> Result<()> {
     #[cfg(target_os = "windows")]
     let (cmd, args): (&str, &[&str]) = match action {
         PowerAction::Lock => ("rundll32.exe", &["user32.dll,LockWorkStation"]),
+        PowerAction::Unlock => {
+            return Err(anyhow!(
+                "unlock action is not supported on Windows due to OS lock screen security"
+            ));
+        }
         PowerAction::Sleep => ("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"]),
         PowerAction::Reboot => ("shutdown", &["/r", "/t", "5"]),
     };
@@ -116,6 +122,7 @@ pub fn execute_power_action(action: PowerAction) -> Result<()> {
     #[cfg(target_os = "linux")]
     let (cmd, args): (&str, &[&str]) = match action {
         PowerAction::Lock => ("loginctl", &["lock-session"]),
+        PowerAction::Unlock => ("loginctl", &["unlock-session"]),
         PowerAction::Sleep => ("systemctl", &["suspend"]),
         PowerAction::Reboot => ("systemctl", &["reboot"]),
     };

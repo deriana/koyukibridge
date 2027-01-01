@@ -25,6 +25,7 @@ struct Cli {
 #[derive(Clone, Copy, ValueEnum)]
 enum PowerArg {
     Lock,
+    Unlock,
     Sleep,
     Reboot,
 }
@@ -33,6 +34,7 @@ impl From<PowerArg> for PowerAction {
     fn from(v: PowerArg) -> Self {
         match v {
             PowerArg::Lock => Self::Lock,
+            PowerArg::Unlock => Self::Unlock,
             PowerArg::Sleep => Self::Sleep,
             PowerArg::Reboot => Self::Reboot,
         }
