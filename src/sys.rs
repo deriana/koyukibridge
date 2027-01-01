@@ -8,7 +8,7 @@ use std::net::UdpSocket;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tracing::info;
+use tracing::{info, warn};
 
 pub const CHANNEL_SYS: &str = "koyuki.sys";
 
@@ -375,7 +375,19 @@ pub async fn handle_sys_message(
                 action = ?action,
                 "executing allowlisted power action"
             );
-            tokio::task::spawn_blocking(move || execute_power_action(action)).await??;
+            if matches!(action, PowerAction::Sleep | PowerAction::Reboot) {
+                // The connection goes down with the device, so let the answer out first.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    match tokio::task::spawn_blocking(move || execute_power_action(action)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => warn!("{action:?} failed: {err:#}"),
+                        Err(err) => warn!("{action:?} task panicked: {err}"),
+                    }
+                });
+            } else {
+                tokio::task::spawn_blocking(move || execute_power_action(action)).await??;
+            }
         }
         SysCommand::CapsRequest {
             request_id,

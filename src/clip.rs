@@ -133,12 +133,18 @@ pub fn record_history_at(path: &Path, entry: ClipHistoryEntry) {
     }
 }
 
-pub fn load_history(limit: usize) -> Vec<ClipHistoryEntry> {
-    let mut items: Vec<ClipHistoryEntry> = std::fs::read(default_history_path())
+/// Read history in display order (pinned first, then newest), which is what history indexes refer to.
+fn read_history_sorted(path: &Path) -> Vec<ClipHistoryEntry> {
+    let mut items: Vec<ClipHistoryEntry> = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     items.sort_by_key(|e| (!e.pinned, std::cmp::Reverse(e.ts_ms)));
+    items
+}
+
+pub fn load_history(limit: usize) -> Vec<ClipHistoryEntry> {
+    let mut items = read_history_sorted(&default_history_path());
     items.truncate(limit.min(MAX_HISTORY_ITEMS));
     items
 }
@@ -152,10 +158,7 @@ pub fn save_history_at(path: &Path, items: &[ClipHistoryEntry]) -> Result<()> {
 }
 
 pub fn pin_history_item_at(path: &Path, index: usize, pinned: bool) -> Result<()> {
-    let mut items: Vec<ClipHistoryEntry> = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut items = read_history_sorted(path);
     let len = items.len();
     let entry = items
         .get_mut(index)
@@ -165,10 +168,7 @@ pub fn pin_history_item_at(path: &Path, index: usize, pinned: bool) -> Result<()
 }
 
 pub fn delete_history_item_at(path: &Path, index: usize) -> Result<()> {
-    let mut items: Vec<ClipHistoryEntry> = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut items = read_history_sorted(path);
     if index >= items.len() {
         return Err(anyhow!("history index {index} out of range (len={})", items.len()));
     }
@@ -668,6 +668,27 @@ mod tests {
         assert_eq!(clear_history_at(&path, true).unwrap(), 0);
         delete_history_item_at(&path, 0).unwrap();
         assert!(std::fs::read(&path).unwrap() == b"[]");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn history_indexes_follow_display_order_after_pinning() {
+        let path = std::env::temp_dir().join(format!("koyukibridge-hist-order-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        for (ts_ms, text) in [(1, "old"), (2, "mid"), (3, "new")] {
+            record_history_at(&path, ClipHistoryEntry {
+                text: text.into(),
+                ts_ms,
+                source: "pc-win".into(),
+                is_otp: false,
+                pinned: false,
+            });
+        }
+        // Shown as new, mid, old. Pinning "old" moves it to the top: old, new, mid.
+        pin_history_item_at(&path, 2, true).unwrap();
+        delete_history_item_at(&path, 1).unwrap();
+        let left: Vec<String> = read_history_sorted(&path).into_iter().map(|e| e.text).collect();
+        assert_eq!(left, ["old", "mid"]);
         let _ = std::fs::remove_file(&path);
     }
 }

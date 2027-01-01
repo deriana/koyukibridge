@@ -111,28 +111,36 @@ pub fn open_url_local(url: &str) -> Result<()> {
     let safe = validate_http_url(url)?;
 
     #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("rundll32.exe")
+    let mut child = std::process::Command::new("rundll32.exe")
         .args(["url.dll,FileProtocolHandler", safe])
-        .status()?;
+        .spawn()?;
 
     #[cfg(target_os = "linux")]
-    let status = std::process::Command::new("xdg-open").arg(safe).status()?;
+    let mut child = std::process::Command::new("xdg-open").arg(safe).spawn()?;
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     return Err(anyhow!("open_url unsupported on this OS"));
 
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        if !status.success() {
-            return Err(anyhow!("browser launch exited with {status}"));
+        // `xdg-open` can stay around as long as the browser it started, so only wait for an early failure.
+        for _ in 0..30 {
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    return Err(anyhow!("browser launch exited with {status}"));
+                }
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
+        std::thread::spawn(move || child.wait());
         Ok(())
     }
 }
 
 /// Show a best-effort local desktop notification (respects `enable_notify` setting).
 pub fn notify_local(title: &str, body: &str) {
-    if !crate::config::load_settings().enable_notify {
+    if cfg!(test) || !crate::config::load_settings().enable_notify {
         return;
     }
     let t = title.chars().take(120).collect::<String>();
@@ -215,7 +223,8 @@ pub async fn handle_app_message(
                 url = %safe,
                 "opening handed-off URL"
             );
-            open_url_local(safe)?;
+            let safe = safe.to_string();
+            tokio::task::spawn_blocking(move || open_url_local(&safe)).await??;
         }
         AppCommand::Notify { title, body } => {
             info!(

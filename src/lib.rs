@@ -1,6 +1,7 @@
 pub mod app;
 pub mod clip;
 pub mod config;
+pub mod confirm;
 pub mod fs;
 pub mod ipc;
 pub mod photo;
@@ -15,6 +16,7 @@ use app::{AppCommand, CHANNEL_APP, handle_app_message, request_app_list, validat
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clip::{CHANNEL_CLIP, LoopGuard, apply_incoming_clip, parse_incoming_clip, run_clipboard_watcher};
+use confirm::send_confirmed;
 use fs::{
     CHANNEL_FS, FsCommand, FsEntry, collect_drop_files, handle_fs_message,
     receive_drop_stream, request_fs_list, request_fs_pull, send_drop_file,
@@ -22,8 +24,8 @@ use fs::{
 use ipc::{Backoff, build_ipc_client};
 use koyuki_ipc::{IpcClient, IpcEvent};
 use photo::{
-    CHANNEL_PHOTO, PhotoEntry, default_backup_dir, handle_photo_message, receive_photo_backup,
-    request_photo_list, request_photo_pull, run_photo_backup_watcher, send_photo_backup,
+    CHANNEL_PHOTO, PhotoEntry, handle_photo_message, receive_photo_backup, request_photo_list,
+    request_photo_pull, request_photo_thumb, run_photo_backup_watcher, send_photo_backup,
 };
 use remote::{
     CHANNEL_REMOTE, InputAction, MediaAction, RemoteCommand, handle_remote_message,
@@ -206,33 +208,27 @@ pub async fn drop_file_checked(client: &IpcClient, peer: &str, path: &Path) -> R
 
 pub async fn fs_mkdir_checked(client: &IpcClient, peer: &str, path: &str) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
-    let payload = serde_json::to_vec(&FsCommand::Mkdir {
+    let command = FsCommand::Mkdir {
         path: path.to_string(),
-    })?;
-    client
-        .send_message(&target.record.node_id, CHANNEL_FS, payload)
-        .await
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_FS, &command).await
 }
 
 pub async fn fs_rename_checked(client: &IpcClient, peer: &str, from: &str, to: &str) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
-    let payload = serde_json::to_vec(&FsCommand::Rename {
+    let command = FsCommand::Rename {
         from: from.to_string(),
         to: to.to_string(),
-    })?;
-    client
-        .send_message(&target.record.node_id, CHANNEL_FS, payload)
-        .await
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_FS, &command).await
 }
 
 pub async fn fs_delete_checked(client: &IpcClient, peer: &str, path: &str) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
-    let payload = serde_json::to_vec(&FsCommand::Delete {
+    let command = FsCommand::Delete {
         path: path.to_string(),
-    })?;
-    client
-        .send_message(&target.record.node_id, CHANNEL_FS, payload)
-        .await
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_FS, &command).await
 }
 
 pub async fn request_screenshot_checked(client: &IpcClient, peer: &str, out: &Path) -> Result<u64> {
@@ -258,13 +254,11 @@ pub async fn send_wol_checked(
 ) -> Result<()> {
     sys::build_wol_packet(mac)?;
     let target = ensure_peer_online(client, peer).await?;
-    let payload = serde_json::to_vec(&SysCommand::WakeOnLan {
+    let command = SysCommand::WakeOnLan {
         mac: mac.to_string(),
         broadcast,
-    })?;
-    client
-        .send_message(&target.record.node_id, CHANNEL_SYS, payload)
-        .await
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_SYS, &command).await
 }
 
 pub async fn send_power_checked(
@@ -273,21 +267,17 @@ pub async fn send_power_checked(
     action: PowerAction,
 ) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
-    let payload = serde_json::to_vec(&SysCommand::Power { action })?;
-    client
-        .send_message(&target.record.node_id, CHANNEL_SYS, payload)
-        .await
+    let command = SysCommand::Power { action };
+    send_confirmed(client, &target.record.node_id, CHANNEL_SYS, &command).await
 }
 
 pub async fn send_open_url_checked(client: &IpcClient, peer: &str, url: &str) -> Result<()> {
     let safe = validate_http_url(url)?;
     let target = ensure_peer_online(client, peer).await?;
-    let payload = serde_json::to_vec(&AppCommand::OpenUrl {
+    let command = AppCommand::OpenUrl {
         url: safe.to_string(),
-    })?;
-    client
-        .send_message(&target.record.node_id, CHANNEL_APP, payload)
-        .await
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
 }
 
 pub async fn send_notify_checked(
@@ -297,21 +287,17 @@ pub async fn send_notify_checked(
     body: &str,
 ) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
-    let payload = serde_json::to_vec(&AppCommand::Notify {
+    let command = AppCommand::Notify {
         title: title.to_string(),
         body: body.to_string(),
-    })?;
-    client
-        .send_message(&target.record.node_id, CHANNEL_APP, payload)
-        .await
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
 }
 
 pub async fn send_ring_checked(client: &IpcClient, peer: &str, seconds: u32) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
-    let payload = serde_json::to_vec(&AppCommand::Ring { seconds })?;
-    client
-        .send_message(&target.record.node_id, CHANNEL_APP, payload)
-        .await
+    let command = AppCommand::Ring { seconds };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
 }
 
 pub async fn list_remote_apps_checked(client: &IpcClient, peer: &str) -> Result<Vec<String>> {
@@ -325,10 +311,8 @@ pub async fn send_media_checked(
     action: MediaAction,
 ) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
-    let payload = serde_json::to_vec(&RemoteCommand::Media { action })?;
-    client
-        .send_message(&target.record.node_id, CHANNEL_REMOTE, payload)
-        .await
+    let command = RemoteCommand::Media { action };
+    send_confirmed(client, &target.record.node_id, CHANNEL_REMOTE, &command).await
 }
 
 pub async fn send_input_checked(
@@ -337,20 +321,16 @@ pub async fn send_input_checked(
     action: InputAction,
 ) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
-    let payload = serde_json::to_vec(&RemoteCommand::Input { action })?;
-    client
-        .send_message(&target.record.node_id, CHANNEL_REMOTE, payload)
-        .await
+    let command = RemoteCommand::Input { action };
+    send_confirmed(client, &target.record.node_id, CHANNEL_REMOTE, &command).await
 }
 
 pub async fn send_launch_checked(client: &IpcClient, peer: &str, alias: &str) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
-    let payload = serde_json::to_vec(&AppCommand::Launch {
+    let command = AppCommand::Launch {
         alias: alias.to_string(),
-    })?;
-    client
-        .send_message(&target.record.node_id, CHANNEL_APP, payload)
-        .await
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
 }
 
 pub async fn list_remote_fs_checked(
@@ -387,19 +367,31 @@ pub async fn list_remote_photos_checked(
     client: &IpcClient,
     peer: &str,
     limit: usize,
+    offset: usize,
 ) -> Result<Vec<PhotoEntry>> {
     let target = ensure_peer_online(client, peer).await?;
-    request_photo_list(client, &target.record.node_id, limit).await
+    request_photo_list(client, &target.record.node_id, limit, offset).await
+}
+
+pub async fn remote_photo_thumb_checked(
+    client: &IpcClient,
+    peer: &str,
+    name: &str,
+    id: Option<String>,
+) -> Result<Vec<u8>> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_photo_thumb(client, &target.record.node_id, name, id, 320).await
 }
 
 pub async fn pull_remote_photo_checked(
     client: &IpcClient,
     peer: &str,
     name: &str,
+    id: Option<String>,
     out_path: &Path,
 ) -> Result<u64> {
     let target = ensure_peer_online(client, peer).await?;
-    request_photo_pull(client, &target.record.node_id, name, out_path).await
+    request_photo_pull(client, &target.record.node_id, name, id, out_path).await
 }
 
 pub async fn backup_photo_checked(client: &IpcClient, peer: &str, file: &Path) -> Result<u64> {
@@ -492,7 +484,6 @@ async fn run_session(
     });
 
     let photo_client = client.clone();
-    let backup_dir = default_backup_dir();
     let mut photo_stop = stop_rx;
     let photo_task = tokio::spawn(async move {
         loop {
@@ -501,6 +492,7 @@ async fn run_session(
                 res = photo_client.accept_stream(CHANNEL_PHOTO) => {
                     match res {
                         Ok((notice, ws)) => {
+                            let backup_dir = config::load_settings().backup_dir;
                             if let Err(err) = receive_photo_backup(notice, ws, &backup_dir).await {
                                 error!("photo backup receive failed: {err:#}");
                             }
@@ -548,7 +540,9 @@ async fn run_session(
                             CHANNEL_REMOTE => {
                                 let remote_client = client.clone();
                                 tokio::spawn(async move {
-                                    if let Err(err) = handle_remote_message(&remote_client, &from_node_id, &from_name, &raw).await {
+                                    let res = handle_remote_message(&remote_client, &from_node_id, &from_name, &raw).await;
+                                    confirm::reply(&remote_client, &from_node_id, &raw, &res).await;
+                                    if let Err(err) = res {
                                         warn!("remote request from '{from_name}' ({from_node_id}) failed: {err:#}");
                                     }
                                 });
@@ -556,7 +550,9 @@ async fn run_session(
                             CHANNEL_SYS => {
                                 let sys_client = client.clone();
                                 tokio::spawn(async move {
-                                    if let Err(err) = handle_sys_message(&sys_client, &from_node_id, &from_name, &raw).await {
+                                    let res = handle_sys_message(&sys_client, &from_node_id, &from_name, &raw).await;
+                                    confirm::reply(&sys_client, &from_node_id, &raw, &res).await;
+                                    if let Err(err) = res {
                                         warn!("sys request from '{from_name}' ({from_node_id}) failed: {err:#}");
                                     }
                                 });
@@ -564,7 +560,9 @@ async fn run_session(
                             CHANNEL_APP => {
                                 let app_client = client.clone();
                                 tokio::spawn(async move {
-                                    if let Err(err) = handle_app_message(&app_client, &from_node_id, &from_name, &raw).await {
+                                    let res = handle_app_message(&app_client, &from_node_id, &from_name, &raw).await;
+                                    confirm::reply(&app_client, &from_node_id, &raw, &res).await;
+                                    if let Err(err) = res {
                                         warn!("app command from '{from_name}' ({from_node_id}) failed: {err:#}");
                                     }
                                 });
@@ -572,7 +570,9 @@ async fn run_session(
                             CHANNEL_FS => {
                                 let fs_client = client.clone();
                                 tokio::spawn(async move {
-                                    if let Err(err) = handle_fs_message(&fs_client, &from_node_id, &from_name, &raw).await {
+                                    let res = handle_fs_message(&fs_client, &from_node_id, &from_name, &raw).await;
+                                    confirm::reply(&fs_client, &from_node_id, &raw, &res).await;
+                                    if let Err(err) = res {
                                         warn!("fs request from '{from_name}' ({from_node_id}) failed: {err:#}");
                                     }
                                 });
@@ -611,4 +611,254 @@ async fn run_session(
     fs_task.abort();
     photo_task.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::SinkExt;
+    use koyuki_core::{KoyukiNode, KoyukiPaths, LocalIdentity};
+    use koyuki_ipc::{IpcServerHandle, start_ipc_server};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    struct Device {
+        client: IpcClient,
+        node: KoyukiNode,
+        server: IpcServerHandle,
+    }
+
+    impl Device {
+        async fn start(root: &Path, name: &str) -> Self {
+            let paths = KoyukiPaths::from_dir(root.join(name));
+            LocalIdentity::init(&paths, Some(name.into()), vec![], true).unwrap();
+            let token = paths.load_or_create_ipc_token().unwrap();
+            let node = KoyukiNode::start_local_only(&paths).await.unwrap();
+            let server = start_ipc_server(node.clone(), token.clone(), "127.0.0.1:0", None)
+                .await
+                .unwrap();
+            let client = IpcClient::new(format!("http://{}", server.local_addr), token);
+            Self { client, node, server }
+        }
+
+        async fn stop(self) {
+            self.server.shutdown();
+            self.node.shutdown().await;
+        }
+    }
+
+    /// Two paired devices on real nodes, and an empty folder for the test's files.
+    async fn pair(tag: &str) -> (PathBuf, Device, Device) {
+        let root = std::env::temp_dir().join(format!("koyukibridge-e2e-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        let receiver = Device::start(&root, &format!("{tag}-receiver")).await;
+        let sender = Device::start(&root, &format!("{tag}-sender")).await;
+        let ticket = receiver.client.pair(60).await.unwrap().ticket;
+        sender.client.join(&ticket).await.unwrap();
+        sender.client.ping(&format!("{tag}-receiver")).await.unwrap();
+        (root, receiver, sender)
+    }
+
+    /// Run the bridge on `device` as `koyukid` does, without the clipboard.
+    async fn run_bridge(device: &Device, drop_dir: PathBuf) -> watch::Sender<bool> {
+        let (stop, stopped) = watch::channel(false);
+        let guard = Arc::new(Mutex::new(LoopGuard::new()));
+        tokio::spawn(run_session(device.client.clone(), "test".into(), drop_dir, true, guard, stopped));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn folder_drop_and_command_answers_e2e() {
+        let (root, receiver, sender) = pair("drop").await;
+        let drop_dir = root.join("in");
+        let stop = run_bridge(&receiver, drop_dir.clone()).await;
+
+        let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(root.join("out/big.bin"), &big).unwrap();
+        std::fs::write(root.join("out/empty.txt"), b"").unwrap();
+        std::fs::write(root.join("out/note.txt"), b"halo").unwrap();
+        let sent = drop_file_checked(&sender.client, "drop-receiver", &root.join("out")).await.unwrap();
+        // The sender only returns once the peer has saved everything, so no waiting here.
+        assert_eq!(sent, (3, 700_004));
+        assert_eq!(names(&drop_dir), ["big.bin", "empty.txt", "note.txt"]);
+        assert_eq!(std::fs::read(drop_dir.join("big.bin")).unwrap(), big);
+
+        send_notify_checked(&sender.client, "drop-receiver", "t", "b").await.unwrap();
+        let refused = send_launch_checked(&sender.client, "drop-receiver", "no-such-app").await;
+        assert!(refused.unwrap_err().to_string().contains("allowlist"));
+        let refused = fs_mkdir_checked(&sender.client, "drop-receiver", "../outside").await;
+        assert!(refused.unwrap_err().to_string().contains("access denied"));
+
+        let _ = stop.send(true);
+        sender.stop().await;
+        receiver.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cut_off_drop_is_not_saved_and_resumes_e2e() {
+        let (root, receiver, sender) = pair("cut").await;
+        let drop_dir = root.join("in");
+        let stop = run_bridge(&receiver, drop_dir.clone()).await;
+
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 241) as u8).collect();
+        let file = root.join("out/video.bin");
+        std::fs::write(&file, &data).unwrap();
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let modified_ms = modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+
+        // A sender that disappears after 100,000 bytes.
+        let meta = serde_json::to_vec(&fs::DropMeta {
+            name: "video.bin".into(),
+            size: data.len() as u64,
+            modified_ms,
+            confirm: false,
+        })
+        .unwrap();
+        let mut ws = sender.client.open_stream("cut-receiver", CHANNEL_FS, &meta).await.unwrap();
+        futures_util::StreamExt::next(&mut ws).await.unwrap().unwrap();
+        ws.send(WsMessage::Binary(data[..100_000].to_vec().into())).await.unwrap();
+        ws.close(None).await.unwrap();
+        drop(ws);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let left = names(&drop_dir);
+        assert_eq!(left.len(), 1);
+        assert!(left[0].ends_with(".part"), "a cut off file must stay partial: {left:?}");
+        assert_eq!(std::fs::metadata(drop_dir.join(&left[0])).unwrap().len(), 100_000);
+
+        send_drop_file(&sender.client, "cut-receiver", &file).await.unwrap();
+        assert_eq!(names(&drop_dir), ["video.bin"]);
+        assert_eq!(std::fs::read(drop_dir.join("video.bin")).unwrap(), data);
+
+        let _ = stop.send(true);
+        sender.stop().await;
+        receiver.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn photo_backup_keeps_both_and_keeps_accepting_e2e() {
+        let (root, receiver, sender) = pair("photo").await;
+        let backup = root.join("backup");
+        let accept_client = receiver.client.clone();
+        let accept_dir = backup.clone();
+        let accepting = tokio::spawn(async move {
+            loop {
+                let (notice, ws) = accept_client.accept_stream(CHANNEL_PHOTO).await.unwrap();
+                receive_photo_backup(notice, ws, &accept_dir).await.unwrap();
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let photo = root.join("out/IMG_1.jpg");
+        std::fs::write(&photo, b"first").unwrap();
+        assert_eq!(send_photo_backup(&sender.client, "photo-receiver", &photo).await.unwrap(), 5);
+        // Skips used to lose the channel, which stopped every later backup.
+        for _ in 0..3 {
+            assert_eq!(send_photo_backup(&sender.client, "photo-receiver", &photo).await.unwrap(), 0);
+        }
+        std::fs::write(&photo, b"another photo").unwrap();
+        assert_eq!(send_photo_backup(&sender.client, "photo-receiver", &photo).await.unwrap(), 13);
+        assert_eq!(names(&backup), ["IMG_1 (1).jpg", "IMG_1.jpg"]);
+        assert_eq!(std::fs::read(backup.join("IMG_1.jpg")).unwrap(), b"first");
+
+        accepting.abort();
+        sender.stop().await;
+        receiver.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What koyukimobile does: it has the node itself instead of koyukid's IPC, so it reads and
+    /// writes the raw streams. Keep this in step with its `PhotoBridge.kt`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phone_gallery_and_backup_e2e() {
+        let (root, pc, phone) = pair("phone").await;
+        let mut messages = phone.node.subscribe_messages();
+        let node = phone.node.clone();
+        let serving = tokio::spawn(async move {
+            while let Ok(msg) = messages.recv().await {
+                let req: serde_json::Value = serde_json::from_slice(&msg.payload).unwrap();
+                let (meta, body): (&str, &str) = match req["type"].as_str().unwrap() {
+                    "list" if req["offset"] == 0 => {
+                        ("", r#"[{"id":"7","name":"IMG_1.jpg","size":5,"modified_unix":1}]"#)
+                    }
+                    "list" => ("", r#"{"error":"photo access is off"}"#),
+                    "thumb" if req["id"] == "7" => ("", "jpeg"),
+                    "thumb" => ("", ""),
+                    "pull" => (r#"{"name":"IMG_1.jpg","size":5}"#, "photo"),
+                    other => panic!("unexpected request {other}"),
+                };
+                let channel = req["reply_channel"].as_str().unwrap();
+                let mut stream =
+                    node.open_byte_stream(&msg.from_node_id, channel, meta.into()).await.unwrap();
+                stream.send.write_all(body.as_bytes()).await.unwrap();
+                stream.send.finish().unwrap();
+                while let Ok(Some(_)) = stream.recv.read(&mut [0; 64]).await {}
+            }
+        });
+
+        let peer = "phone-sender";
+        let photos = list_remote_photos_checked(&pc.client, peer, 50, 0).await.unwrap();
+        assert_eq!((photos[0].name.as_str(), photos[0].id.as_deref()), ("IMG_1.jpg", Some("7")));
+        let refused = list_remote_photos_checked(&pc.client, peer, 50, 50).await;
+        assert_eq!(refused.unwrap_err().to_string(), "photo access is off");
+        let id = photos[0].id.clone();
+        let thumb = remote_photo_thumb_checked(&pc.client, peer, "IMG_1.jpg", id.clone()).await;
+        assert_eq!(thumb.unwrap(), b"jpeg");
+        assert!(remote_photo_thumb_checked(&pc.client, peer, "IMG_1.jpg", None).await.is_err());
+        let pulled = root.join("pulled.jpg");
+        pull_remote_photo_checked(&pc.client, peer, "IMG_1.jpg", id, &pulled).await.unwrap();
+        assert_eq!(std::fs::read(&pulled).unwrap(), b"photo");
+
+        let backup = root.join("backup");
+        let accept_client = pc.client.clone();
+        let accept_dir = backup.clone();
+        let accepting = tokio::spawn(async move {
+            loop {
+                let (notice, ws) = accept_client.accept_stream(CHANNEL_PHOTO).await.unwrap();
+                receive_photo_backup(notice, ws, &accept_dir).await.unwrap();
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let meta = br#"{"name":"IMG_2.jpg","size":4,"modified_ms":1700000000000,"confirm":true}"#;
+        for expected in ["ok;confirm\n", "skip"] {
+            let mut buf = [0; 64];
+            let mut stream = loop {
+                // Right after another photo the PC isn't accepting again yet.
+                let mut stream =
+                    phone.node.open_byte_stream("phone-receiver", CHANNEL_PHOTO, meta.to_vec()).await.unwrap();
+                if let Ok(Some(n)) = stream.recv.read(&mut buf).await {
+                    assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), expected);
+                    break stream;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            };
+            if expected != "skip" {
+                stream.send.write_all(b"data").await.unwrap();
+                let n = stream.recv.read(&mut buf).await.unwrap().unwrap();
+                assert_eq!(&buf[..n], b"done\n");
+            }
+            stream.send.finish().unwrap();
+        }
+        assert_eq!(names(&backup), ["IMG_2.jpg"]);
+        let taken = std::fs::metadata(backup.join("IMG_2.jpg")).unwrap().modified().unwrap();
+        assert_eq!(taken.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000);
+
+        accepting.abort();
+        serving.abort();
+        phone.stop().await;
+        pc.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

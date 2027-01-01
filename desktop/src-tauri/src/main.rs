@@ -14,8 +14,17 @@ use koyukibridge::fs::FsEntry;
 use koyukibridge::ipc::build_ipc_client;
 use koyukibridge::photo::PhotoEntry;
 use koyukibridge::remote::MediaAction;
+use koyukibridge::rules::{AutomationRule, default_rules_path, load_rules_from, set_rule_enabled_at};
 use koyukibridge::sys::{BridgeCaps, PowerAction, SysStats};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::task::AbortHandle;
+
+/// Running SSH proxies by peer name.
+#[derive(Default)]
+struct SshProxies(Mutex<HashMap<String, (u16, AbortHandle)>>);
 
 fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -63,6 +72,14 @@ async fn drop_file(peer: String, file_path: String) -> Result<(usize, u64), Stri
 async fn fs_mkdir(peer: String, path: String) -> Result<(), String> {
     let client = build_ipc_client().map_err(err_str)?;
     koyukibridge::fs_mkdir_checked(&client, &peer, &path)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn fs_rename(peer: String, from: String, to: String) -> Result<(), String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::fs_rename_checked(&client, &peer, &from, &to)
         .await
         .map_err(err_str)
 }
@@ -167,11 +184,100 @@ async fn send_notify(peer: String, title: String, body: String) -> Result<(), St
 }
 
 #[tauri::command]
-async fn list_photos(peer: String, limit: usize) -> Result<Vec<PhotoEntry>, String> {
+async fn list_photos(peer: String, limit: usize, offset: usize) -> Result<Vec<PhotoEntry>, String> {
     let client = build_ipc_client().map_err(err_str)?;
-    koyukibridge::list_remote_photos_checked(&client, &peer, limit)
+    koyukibridge::list_remote_photos_checked(&client, &peer, limit, offset)
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+async fn pull_photo(
+    peer: String,
+    name: String,
+    id: Option<String>,
+    out_path: String,
+) -> Result<u64, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::pull_remote_photo_checked(&client, &peer, &name, id, &PathBuf::from(out_path))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn photo_thumb(peer: String, name: String, id: Option<String>) -> Result<String, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    let image = koyukibridge::remote_photo_thumb_checked(&client, &peer, &name, id)
+        .await
+        .map_err(err_str)?;
+    Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(&image)))
+}
+
+#[tauri::command]
+async fn ssh_proxy_start(
+    proxies: tauri::State<'_, SshProxies>,
+    peer: String,
+    port: u16,
+) -> Result<(), String> {
+    if ssh_proxy_list(proxies.clone()).contains_key(&peer) {
+        return Err(format!("SSH proxy for {peer} is already running"));
+    }
+    let client = build_ipc_client().map_err(err_str)?;
+    let target = peer.clone();
+    let mut task =
+        tokio::spawn(async move { koyukibridge::ssh_proxy_checked(&client, &target, port).await });
+    // The proxy runs until it is stopped, so ending this early means the port or the peer failed.
+    match tokio::time::timeout(Duration::from_millis(700), &mut task).await {
+        Ok(Ok(Err(err))) => Err(format!("{err:#}")),
+        Ok(_) => Err("SSH proxy stopped unexpectedly".into()),
+        Err(_) => {
+            let mut running = proxies.0.lock().map_err(err_str)?;
+            running.insert(peer, (port, task.abort_handle()));
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+fn ssh_proxy_stop(proxies: tauri::State<'_, SshProxies>, peer: String) {
+    if let Ok(mut running) = proxies.0.lock()
+        && let Some((_, task)) = running.remove(&peer)
+    {
+        task.abort();
+    }
+}
+
+#[tauri::command]
+fn ssh_proxy_list(proxies: tauri::State<'_, SshProxies>) -> HashMap<String, u16> {
+    let Ok(mut running) = proxies.0.lock() else {
+        return HashMap::new();
+    };
+    running.retain(|_, (_, task)| !task.is_finished());
+    running.iter().map(|(peer, (port, _))| (peer.clone(), *port)).collect()
+}
+
+#[tauri::command]
+fn list_rules() -> Vec<AutomationRule> {
+    load_rules_from(&default_rules_path())
+}
+
+#[tauri::command]
+fn set_rule_enabled(index: usize, name: String, enabled: bool) -> Result<(), String> {
+    set_rule_enabled_at(&default_rules_path(), index, &name, enabled).map_err(err_str)
+}
+
+/// Where `bridge.toml` and `bridge-rules.json` live on this machine.
+#[tauri::command]
+fn get_paths() -> (PathBuf, PathBuf) {
+    (default_config_path(), default_rules_path())
+}
+
+/// Find an entry by content, since a new clipboard entry shifts every index.
+fn clip_index(ts_ms: u64, text: &str) -> Result<usize, String> {
+    load_history(usize::MAX)
+        .iter()
+        .position(|e| e.ts_ms == ts_ms && e.text == text)
+        .ok_or_else(|| "this entry is no longer in the history".into())
 }
 
 #[tauri::command]
@@ -180,13 +286,13 @@ fn get_clip_history(limit: usize) -> Vec<ClipHistoryEntry> {
 }
 
 #[tauri::command]
-fn pin_clip(index: usize, pinned: bool) -> Result<(), String> {
-    pin_history_item_at(&default_history_path(), index, pinned).map_err(err_str)
+fn pin_clip(ts_ms: u64, text: String, pinned: bool) -> Result<(), String> {
+    pin_history_item_at(&default_history_path(), clip_index(ts_ms, &text)?, pinned).map_err(err_str)
 }
 
 #[tauri::command]
-fn rm_clip(index: usize) -> Result<(), String> {
-    delete_history_item_at(&default_history_path(), index).map_err(err_str)
+fn rm_clip(ts_ms: u64, text: String) -> Result<(), String> {
+    delete_history_item_at(&default_history_path(), clip_index(ts_ms, &text)?).map_err(err_str)
 }
 
 #[tauri::command]
@@ -211,6 +317,7 @@ fn set_setting(key: String, value: String) -> Result<BridgeSettings, String> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(SshProxies::default())
         .invoke_handler(tauri::generate_handler![
             list_peers,
             get_sys_stats,
@@ -218,6 +325,7 @@ fn main() {
             list_fs,
             drop_file,
             fs_mkdir,
+            fs_rename,
             fs_rm,
             pull_fs,
             take_screenshot,
@@ -229,6 +337,14 @@ fn main() {
             ring_peer,
             send_notify,
             list_photos,
+            pull_photo,
+            photo_thumb,
+            ssh_proxy_start,
+            ssh_proxy_stop,
+            ssh_proxy_list,
+            list_rules,
+            set_rule_enabled,
+            get_paths,
             get_clip_history,
             pin_clip,
             rm_clip,

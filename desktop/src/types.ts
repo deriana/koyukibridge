@@ -1,7 +1,8 @@
 export interface PeerRecord {
   node_id: string;
   name: string;
-  os: string;
+  // Systems koyukid does not know arrive as { other: "name" }.
+  os: string | { other: string };
   capabilities: string[];
   status: string;
 }
@@ -10,8 +11,9 @@ export interface PeerPresence {
   node_id: string;
   state: string;
   path: string;
-  rtt_ms: number | null;
-  remote_addr: string | null;
+  // koyukid omits these keys entirely when unknown, so they arrive as undefined, not null.
+  rtt_ms?: number;
+  remote_addr?: string;
   last_seen_unix: number;
 }
 
@@ -48,6 +50,8 @@ export interface FsEntry {
 
 export interface PhotoEntry {
   name: string;
+  // Tells photos with the same name apart; missing from peers that don't send it.
+  id?: string;
   size: number;
   modified_unix: number;
 }
@@ -72,4 +76,56 @@ export interface BridgeSettings {
   theme_sync: boolean;
 }
 
-export type TabId = "control" | "files" | "clipboard" | "screen" | "settings";
+export type AutomationRule = {
+  name: string;
+  trigger: "lan_connected" | "otp_received" | "drop_received";
+  enabled: boolean;
+} & ({ action: "notify"; title: string; body: string } | { action: "log"; message: string });
+
+export interface Transfer {
+  id: number;
+  name: string;
+  direction: "up" | "down";
+  state: "active" | "done" | "failed";
+  detail: string;
+}
+
+export interface Shot {
+  peer: string;
+  url: string;
+  at: number;
+}
+
+export type TabId =
+  | "control"
+  | "files"
+  | "clipboard"
+  | "screen"
+  | "monitor"
+  | "apps"
+  | "terminal"
+  | "automation"
+  | "settings";
+
+/** What every page gets from the app shell. */
+export interface Ctx {
+  peers: PeerView[];
+  peer: PeerView | null;
+  /** Name of the selected peer, empty when there is none. */
+  name: string;
+  online: boolean;
+  ipcError: string | null;
+  settings: BridgeSettings | null;
+  saveSetting: (key: keyof BridgeSettings, value: string) => void;
+  reloadSettings: () => void;
+  notify: (kind: "ok" | "err" | "info", text: string) => void;
+  /** Invoke a command and report how it went. Resolves to false when it failed. */
+  run: (command: string, args: Record<string, unknown>, done: string) => Promise<boolean>;
+  transfers: Transfer[];
+  track: (name: string, direction: Transfer["direction"], job: () => Promise<number>) => Promise<boolean>;
+  sendFiles: (paths: string[]) => Promise<void>;
+  pickAndSend: () => Promise<void>;
+  shot: Shot | null;
+  setShot: (shot: Shot) => void;
+  go: (tab: TabId) => void;
+}

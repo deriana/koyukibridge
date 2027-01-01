@@ -2201,6 +2201,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2658,6 +2660,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "futures-util",
+ "image",
  "koyuki-core",
  "koyuki-ipc",
  "png",

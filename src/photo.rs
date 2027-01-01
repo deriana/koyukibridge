@@ -1,10 +1,12 @@
 //! Photo Explorer & LAN auto-backup receiver over `koyuki.photo`.
 
-use crate::fs::{DropMeta, sanitize_filename};
+use crate::fs::{
+    DropMeta, numbered_name, parse_drop_meta, receive_bytes, sanitize_filename, save_pulled,
+    send_ack, send_file, send_receipt, wait_closed,
+};
 use anyhow::{Context, Result, anyhow};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt, StreamExt};
+use image::ImageDecoder;
 use koyuki_ipc::client::IpcWsStream;
 use koyuki_ipc::{IpcClient, StreamOpenNotice};
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs::{self, File};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::info;
 
@@ -41,16 +43,23 @@ pub enum PhotoCommand {
         reply_channel: String,
         #[serde(default = "default_limit")]
         limit: usize,
+        /// How many of the newest photos to leave out, for loading the next page.
+        #[serde(default)]
+        offset: usize,
     },
     Pull {
         request_id: String,
         reply_channel: String,
         name: String,
+        #[serde(default)]
+        id: Option<String>,
     },
     Thumb {
         request_id: String,
         reply_channel: String,
         name: String,
+        #[serde(default)]
+        id: Option<String>,
         #[serde(default = "default_thumb_dim")]
         max_dim: u32,
     },
@@ -67,6 +76,9 @@ fn default_limit() -> usize {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PhotoEntry {
     pub name: String,
+    /// Tells photos with the same name apart. Only the peer that made it knows what it means.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub size: u64,
     pub modified_unix: u64,
 }
@@ -95,58 +107,42 @@ pub fn default_backup_dir() -> PathBuf {
     default_pictures_dir().join("KoyukiBackup")
 }
 
-/// Receive one incoming `koyuki.photo` backup ByteStream, skipping if identical file size exists.
+/// `id` of photos that are in the backup folder rather than in Pictures.
+const BACKUP_ID: &str = "backup";
+
+/// Where to save a backed up photo: `None` when this name and size is there already, otherwise a
+/// free name, so another photo with the same name is never replaced.
+fn backup_dest(backup_dir: &Path, safe_name: &str, size: u64) -> Option<PathBuf> {
+    let mut n = 0;
+    loop {
+        let path = backup_dir.join(numbered_name(safe_name, n));
+        match std::fs::metadata(&path) {
+            Ok(found) if size > 0 && found.len() == size => return None,
+            Ok(_) => n += 1,
+            Err(_) => return Some(path),
+        }
+    }
+}
+
+/// Receive one incoming `koyuki.photo` backup ByteStream, skipping a photo that is there already.
 pub async fn receive_photo_backup(
     notice: StreamOpenNotice,
     mut ws: IpcWsStream,
     backup_dir: &Path,
 ) -> Result<Option<PathBuf>> {
-    fs::create_dir_all(backup_dir).await?;
-    let meta: DropMeta = STANDARD
-        .decode(&notice.meta_b64)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_else(|| DropMeta {
-            name: "photo.jpg".into(),
-            size: 0,
-        });
+    let meta = parse_drop_meta(&notice.meta_b64);
     let safe_name = sanitize_filename(&meta.name);
-    let dest = backup_dir.join(&safe_name);
-    if meta.size > 0
-        && let Ok(existing) = fs::metadata(&dest).await
-        && existing.len() == meta.size
-    {
-        let _ = ws.send(WsMessage::Text("skip".into())).await;
-        let _ = ws.close(None).await;
+    let Some(dest) = backup_dest(backup_dir, &safe_name, meta.size) else {
+        let _ = ws.send(WsMessage::Binary(b"skip".to_vec().into())).await;
+        wait_closed(&mut ws).await;
         info!(file = %safe_name, "photo backup skipped (already exists with same size)");
         return Ok(None);
-    }
+    };
 
-    let _ = ws.send(WsMessage::Text("ok".into())).await;
-    let part = backup_dir.join(format!("{safe_name}.part"));
-    let mut file = File::create(&part).await?;
-    let mut total = 0u64;
-    let res: Result<()> = async {
-        while let Some(frame) = ws.next().await {
-            match frame? {
-                WsMessage::Binary(b) => {
-                    file.write_all(&b).await?;
-                    total += b.len() as u64;
-                }
-                WsMessage::Close(_) => break,
-                _ => {}
-            }
-        }
-        file.flush().await?;
-        drop(file);
-        Ok(())
-    }
-    .await;
-    if let Err(err) = res {
-        let _ = fs::remove_file(&part).await;
-        return Err(err);
-    }
-    fs::rename(&part, &dest).await?;
+    let res = store_photo(&meta, &mut ws, backup_dir, &dest).await;
+    send_receipt(&mut ws, &meta, &res).await;
+    wait_closed(&mut ws).await;
+    let total = res?;
     info!(
         from = %notice.from_name,
         node_id = %notice.from_node_id,
@@ -157,56 +153,52 @@ pub async fn receive_photo_backup(
     Ok(Some(dest))
 }
 
-fn is_skip_ack(msg: &WsMessage) -> bool {
-    match msg {
-        WsMessage::Text(txt) => txt.trim() == "skip",
-        WsMessage::Binary(bytes) => bytes.trim_ascii() == b"skip",
-        _ => false,
+async fn store_photo(
+    meta: &DropMeta,
+    ws: &mut IpcWsStream,
+    backup_dir: &Path,
+    dest: &Path,
+) -> Result<u64> {
+    fs::create_dir_all(backup_dir).await?;
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    let file = File::create(&part).await?;
+    send_ack(ws, "ok", meta).await?;
+    match receive_bytes(ws, file, 0, meta).await {
+        Ok(total) => {
+            if meta.modified_ms > 0 {
+                // Keeps a backed up roll in the order it was taken. Nice to have, so never fatal.
+                let taken = UNIX_EPOCH + Duration::from_millis(meta.modified_ms);
+                let _ = std::fs::File::options()
+                    .write(true)
+                    .open(&part)
+                    .and_then(|f| f.set_modified(taken));
+            }
+            fs::rename(&part, dest).await?;
+            Ok(total)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&part).await;
+            Err(err)
+        }
     }
 }
 
 /// Upload a photo to `peer`'s `koyuki.photo` backup folder over `ByteStream`.
+/// Returns 0 when the peer has it already.
 pub async fn send_photo_backup(
     client: &IpcClient,
     peer_node_id: &str,
     photo_path: &Path,
 ) -> Result<u64> {
-    let mut file = File::open(photo_path)
-        .await
-        .with_context(|| format!("failed to open {}", photo_path.display()))?;
-    let size = file.metadata().await?.len();
-    let name = photo_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("photo.jpg");
-    let meta = serde_json::to_vec(&DropMeta {
-        name: sanitize_filename(name),
-        size,
-    })?;
-    let mut ws = client.open_stream(peer_node_id, CHANNEL_PHOTO, &meta).await?;
-    if let Ok(Some(Ok(ack))) =
-        tokio::time::timeout(Duration::from_secs(5), ws.next()).await
-        && is_skip_ack(&ack)
-    {
-        let _ = ws.close(None).await;
-        info!(file = %sanitize_filename(name), "photo backup skipped (already exists on peer)");
-        return Ok(0);
+    let sent = send_file(client, peer_node_id, CHANNEL_PHOTO, photo_path).await?;
+    if sent.is_none() {
+        info!(file = %photo_path.display(), "photo backup skipped (already exists on peer)");
     }
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    let mut sent = 0u64;
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        ws.send(WsMessage::Binary(buf[..n].to_vec().into())).await?;
-        sent += n as u64;
-    }
-    let _ = ws.close(None).await;
-    Ok(sent)
+    Ok(sent.unwrap_or(0))
 }
 
-/// Handle `koyuki.photo` list requests (reads top-level + `KoyukiBackup` in Pictures).
+/// Handle `koyuki.photo` list requests (reads the top level of Pictures and of the backup folder).
 pub async fn handle_photo_message(
     client: &IpcClient,
     from_node_id: &str,
@@ -219,11 +211,11 @@ pub async fn handle_photo_message(
             request_id,
             reply_channel,
             limit,
+            offset,
         } => {
             let cap = limit.clamp(1, 200);
             let mut entries = Vec::new();
-            let pics = default_pictures_dir();
-            for dir in [pics.clone(), pics.join("KoyukiBackup")] {
+            for (dir, id) in photo_dirs() {
                 let Ok(mut rd) = fs::read_dir(&dir).await else { continue };
                 while let Ok(Some(item)) = rd.next_entry().await {
                     let name = item.file_name().to_string_lossy().to_string();
@@ -242,13 +234,14 @@ pub async fn handle_photo_message(
                         .unwrap_or(0);
                     entries.push(PhotoEntry {
                         name,
+                        id: id.map(str::to_string),
                         size: meta.len(),
                         modified_unix,
                     });
                 }
             }
             entries.sort_by_key(|a| std::cmp::Reverse(a.modified_unix));
-            entries.truncate(cap);
+            let entries: Vec<_> = entries.into_iter().skip(offset).take(cap).collect();
             let body = serde_json::to_vec(&entries)?;
             let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
             ws.send(WsMessage::Binary(body.into())).await?;
@@ -265,15 +258,16 @@ pub async fn handle_photo_message(
             request_id,
             reply_channel,
             name,
+            id,
         } => {
             let safe = sanitize_filename(&name);
-            let target = find_photo_path(&safe)
-                .ok_or_else(|| anyhow!("photo '{safe}' not found in Pictures or KoyukiBackup"))?;
+            let target = find_photo_path(&safe, id.as_deref())?;
             let mut file = File::open(&target).await?;
             let size = file.metadata().await?.len();
             let meta = serde_json::to_vec(&DropMeta {
                 name: safe.clone(),
                 size,
+                ..DropMeta::default()
             })?;
             let mut ws = client
                 .open_stream(from_node_id, &reply_channel, &meta)
@@ -300,18 +294,20 @@ pub async fn handle_photo_message(
             request_id,
             reply_channel,
             name,
+            id,
             max_dim,
         } => {
             let safe = sanitize_filename(&name);
-            let target = find_photo_path(&safe)
-                .ok_or_else(|| anyhow!("photo '{safe}' not found in Pictures or KoyukiBackup"))?;
-            let raw_bytes = fs::read(&target).await?;
             let dim = max_dim.clamp(64, 512);
-            let thumb = tokio::task::spawn_blocking(move || generate_png_thumbnail(&raw_bytes, dim))
-                .await??;
+            let target = find_photo_path(&safe, id.as_deref());
+            let thumb = tokio::task::spawn_blocking(move || make_thumbnail(&target?, dim)).await?;
             let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
-            ws.send(WsMessage::Binary(thumb.into())).await?;
+            // An empty answer means "no preview", so the peer doesn't wait for a timeout.
+            if let Ok(jpeg) = &thumb {
+                ws.send(WsMessage::Binary(jpeg.clone().into())).await?;
+            }
             let _ = ws.close(None).await;
+            thumb?;
             info!(
                 to = %from_name,
                 node_id = %from_node_id,
@@ -325,30 +321,75 @@ pub async fn handle_photo_message(
     Ok(())
 }
 
-fn find_photo_path(safe_name: &str) -> Option<PathBuf> {
-    let pics = default_pictures_dir();
-    [pics.join(safe_name), pics.join("KoyukiBackup").join(safe_name)]
-        .into_iter()
-        .find(|p| p.is_file())
+/// The folders whose photos a peer can see, with the `id` that their entries get.
+fn photo_dirs() -> [(PathBuf, Option<&'static str>); 2] {
+    [
+        (default_pictures_dir(), None),
+        (crate::config::load_settings().backup_dir, Some(BACKUP_ID)),
+    ]
 }
 
-/// Nearest-neighbor PNG thumbnail generator using the already-bundled `png` crate.
-pub fn generate_png_thumbnail(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
-    let (rgba, src_w, src_h) = crate::clip::decode_png_to_rgba(png_bytes)?;
-    let scale = (max_dim as f32 / src_w.max(src_h).max(1) as f32).min(1.0);
-    let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
-    let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
-    let mut out_rgba = vec![0u8; (dst_w * dst_h * 4) as usize];
-    for y in 0..dst_h {
-        let sy = ((y as u64 * src_h as u64) / dst_h as u64) as u32;
-        for x in 0..dst_w {
-            let sx = ((x as u64 * src_w as u64) / dst_w as u64) as u32;
-            let si = ((sy * src_w + sx) * 4) as usize;
-            let di = ((y * dst_w + x) * 4) as usize;
-            out_rgba[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+fn find_photo_path(safe_name: &str, id: Option<&str>) -> Result<PathBuf> {
+    photo_dirs()
+        .into_iter()
+        // Peers that don't send ids, and the CLI, get the first match.
+        .filter(|(_, dir_id)| id.is_none() || *dir_id == id)
+        .map(|(dir, _)| dir.join(safe_name))
+        .find(|p| is_photo_filename(safe_name) && p.is_file())
+        .ok_or_else(|| anyhow!("photo '{safe_name}' not found in Pictures or the backup folder"))
+}
+
+/// A small upright JPEG of a JPEG or PNG file.
+fn make_thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
+    let mut decoder = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut img = image::DynamicImage::from_decoder(decoder)?.thumbnail(max_dim, max_dim);
+    img.apply_orientation(orientation);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&img.to_rgb8())?;
+    Ok(jpeg)
+}
+/// Send a photo request and accept the stream that the peer answers with.
+async fn request(
+    client: &IpcClient,
+    peer_node_id: &str,
+    command: impl FnOnce(String, String) -> PhotoCommand,
+) -> Result<(StreamOpenNotice, IpcWsStream)> {
+    let request_id = new_photo_request_id();
+    let reply_channel = format!("{CHANNEL_PHOTO}.{request_id}");
+    let payload = serde_json::to_vec(&command(request_id, reply_channel.clone()))?;
+    let accept_client = client.clone();
+    let mut accept = tokio::spawn(async move { accept_client.accept_stream(&reply_channel).await });
+    // Give `accept_stream` a moment to register the channel on `koyukid`.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let sent = client.send_message(peer_node_id, CHANNEL_PHOTO, payload).await;
+    let answer = match sent {
+        Ok(()) => tokio::time::timeout(Duration::from_secs(20), &mut accept)
+            .await
+            .context("the peer did not answer the photo request"),
+        Err(err) => Err(err),
+    };
+    match answer {
+        Ok(accepted) => accepted?,
+        Err(err) => {
+            accept.abort();
+            Err(err)
         }
     }
-    crate::clip::encode_rgba_to_png(&out_rgba, dst_w, dst_h)
+}
+
+async fn read_answer(ws: &mut IpcWsStream) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    while let Some(frame) = ws.next().await {
+        match frame? {
+            WsMessage::Binary(b) => buf.extend_from_slice(&b),
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    Ok(buf)
 }
 
 /// Pull a photo by basename from `peer` and save it atomically to `out_path`.
@@ -356,48 +397,36 @@ pub async fn request_photo_pull(
     client: &IpcClient,
     peer_node_id: &str,
     name: &str,
+    id: Option<String>,
     out_path: &Path,
 ) -> Result<u64> {
-    let request_id = new_photo_request_id();
-    let reply_channel = format!("{CHANNEL_PHOTO}.{request_id}");
-    let req = serde_json::to_vec(&PhotoCommand::Pull {
-        request_id,
-        reply_channel: reply_channel.clone(),
-        name: sanitize_filename(name),
-    })?;
-    let ac = client.clone();
-    let ch = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    client.send_message(peer_node_id, CHANNEL_PHOTO, req).await?;
-
-    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(20), accept_task)
-        .await
-        .context("timed out waiting for photo pull")???;
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).await?;
-    }
-    let part = out_path.with_extension("photo.part");
-    let mut file = File::create(&part).await?;
-    let mut total = 0u64;
-    while let Some(frame) = ws.next().await {
-        match frame? {
-            WsMessage::Binary(b) => {
-                file.write_all(&b).await?;
-                total += b.len() as u64;
-            }
-            WsMessage::Close(_) => break,
-            _ => {}
-        }
-    }
-    file.flush().await?;
-    drop(file);
-    fs::rename(&part, out_path).await?;
-    Ok(total)
+    let name = sanitize_filename(name);
+    let (notice, mut ws) = request(client, peer_node_id, |request_id, reply_channel| {
+        PhotoCommand::Pull { request_id, reply_channel, name, id }
+    })
+    .await?;
+    save_pulled(&notice, &mut ws, out_path).await
 }
 
+/// Fetch a small preview image (JPEG, or PNG from an older peer) of a photo on `peer`.
+pub async fn request_photo_thumb(
+    client: &IpcClient,
+    peer_node_id: &str,
+    name: &str,
+    id: Option<String>,
+    max_dim: u32,
+) -> Result<Vec<u8>> {
+    let name = sanitize_filename(name);
+    let (_, mut ws) = request(client, peer_node_id, |request_id, reply_channel| {
+        PhotoCommand::Thumb { request_id, reply_channel, name, id, max_dim }
+    })
+    .await?;
+    let image = read_answer(&mut ws).await?;
+    if image.is_empty() {
+        return Err(anyhow!("the peer has no preview of this photo"));
+    }
+    Ok(image)
+}
 /// Periodically back up new photos in `~/Pictures` when connected over LAN to `auto_backup_peer`.
 pub async fn run_photo_backup_watcher(
     client: IpcClient,
@@ -437,39 +466,29 @@ pub async fn run_photo_backup_watcher(
     }
 }
 
-/// Request a recent photo list from `peer`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PhotoListAnswer {
+    Photos(Vec<PhotoEntry>),
+    Refused { error: String },
+}
+
+/// Request a photo list from `peer`, newest first.
 pub async fn request_photo_list(
     client: &IpcClient,
     peer_node_id: &str,
     limit: usize,
+    offset: usize,
 ) -> Result<Vec<PhotoEntry>> {
-    let request_id = new_photo_request_id();
-    let reply_channel = format!("{CHANNEL_PHOTO}.{request_id}");
-    let req = serde_json::to_vec(&PhotoCommand::List {
-        request_id,
-        reply_channel: reply_channel.clone(),
-        limit,
-    })?;
-    let ac = client.clone();
-    let ch = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    client.send_message(peer_node_id, CHANNEL_PHOTO, req).await?;
-
-    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(15), accept_task)
-        .await
-        .context("timed out waiting for photo list")???;
-    let mut buf = Vec::new();
-    while let Some(frame) = ws.next().await {
-        match frame? {
-            WsMessage::Binary(b) => buf.extend_from_slice(&b),
-            WsMessage::Close(_) => break,
-            _ => {}
-        }
+    let (_, mut ws) = request(client, peer_node_id, |request_id, reply_channel| {
+        PhotoCommand::List { request_id, reply_channel, limit, offset }
+    })
+    .await?;
+    match serde_json::from_slice(&read_answer(&mut ws).await?)? {
+        PhotoListAnswer::Photos(photos) => Ok(photos),
+        PhotoListAnswer::Refused { error } => Err(anyhow!("{error}")),
     }
-    Ok(serde_json::from_slice(&buf)?)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,20 +503,30 @@ mod tests {
     }
 
     #[test]
-    fn is_skip_ack_handles_text_and_binary_frames() {
-        assert!(is_skip_ack(&WsMessage::Text("skip".into())));
-        assert!(is_skip_ack(&WsMessage::Binary(b"skip".to_vec().into())));
-        assert!(!is_skip_ack(&WsMessage::Text("ok".into())));
-        assert!(!is_skip_ack(&WsMessage::Binary(b"ok".to_vec().into())));
-        assert!(!is_skip_ack(&WsMessage::Close(None)));
+    fn backup_never_replaces_another_photo() {
+        let dir = std::env::temp_dir().join(format!("koyukibridge-photo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(backup_dest(&dir, "IMG_1.jpg", 3), Some(dir.join("IMG_1.jpg")));
+        std::fs::write(dir.join("IMG_1.jpg"), b"aaa").unwrap();
+        assert_eq!(backup_dest(&dir, "IMG_1.jpg", 3), None);
+        assert_eq!(backup_dest(&dir, "IMG_1.jpg", 4), Some(dir.join("IMG_1 (1).jpg")));
+        // The watcher offers every photo again every 30 s, so the renamed copy must count too.
+        std::fs::write(dir.join("IMG_1 (1).jpg"), b"bbbb").unwrap();
+        assert_eq!(backup_dest(&dir, "IMG_1.jpg", 4), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn generate_png_thumbnail_downscales() {
-        let rgba = vec![100u8; 4 * 4 * 4];
-        let src = crate::clip::encode_rgba_to_png(&rgba, 4, 4).unwrap();
-        let thumb = generate_png_thumbnail(&src, 2).unwrap();
-        let (_, w, h) = crate::clip::decode_png_to_rgba(&thumb).unwrap();
-        assert_eq!((w, h), (2, 2));
+    fn thumbnail_keeps_the_aspect_ratio_and_refuses_other_files() {
+        let path = std::env::temp_dir().join(format!("koyukibridge-thumb-{}.png", std::process::id()));
+        image::RgbaImage::new(400, 200).save(&path).unwrap();
+        let thumb = image::load_from_memory(&make_thumbnail(&path, 100).unwrap()).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (100, 50));
+        std::fs::write(&path, b"not an image").unwrap();
+        assert!(make_thumbnail(&path, 100).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

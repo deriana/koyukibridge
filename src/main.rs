@@ -415,13 +415,13 @@ async fn main() -> Result<()> {
         }
         Command::Photos { peer, limit } => {
             let client = build_ipc_client()?;
-            let photos = list_remote_photos_checked(&client, &peer, limit).await?;
+            let photos = list_remote_photos_checked(&client, &peer, limit, 0).await?;
             println!("{}", serde_json::to_string_pretty(&photos)?);
             Ok(())
         }
         Command::PullPhoto { peer, name, out } => {
             let client = build_ipc_client()?;
-            let bytes = pull_remote_photo_checked(&client, &peer, &name, &out).await?;
+            let bytes = pull_remote_photo_checked(&client, &peer, &name, None, &out).await?;
             info!("pulled photo '{name}' from {peer} to {} ({bytes} bytes)", out.display());
             Ok(())
         }

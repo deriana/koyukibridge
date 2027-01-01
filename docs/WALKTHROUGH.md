@@ -24,11 +24,14 @@ Panduan santai buat baca kode `koyukibridge` v0.3.0. Aturan emasnya tetap: **tid
 | `src/app.rs` | `koyuki.app` | `validate_http_url` (`http/https` saja), `notify_local`, `launch` dari allowlist `bridge-apps.json` |
 | `src/term.rs` | `koyuki.term` | `ssh-proxy` (`ByteStream` ↔ `127.0.0.1:22`, allowlist port `22` saja, tetap pakai OpenSSH key/auth asli) |
 | `src/main.rs` | CLI | Parsing argumen (`run`, `drop`, `ls`, `pull`, `clip-history`, `shot`, `peek`, `sys`, `wol`, `power`, `open`, `launch`, `notify`, `media`, `photos`, `backup-photo`, `ssh-proxy`) |
+| `src/rules.rs` | lokal | `bridge-rules.json`: `fire_rules` (dipanggil engine), `set_rule_enabled_at` (dipakai UI desktop) |
+| `desktop/src-tauri/src/main.rs` | UI desktop | Perintah Tauri tipis di atas helper `*_checked`, plus proxy SSH yang hidup selama aplikasi terbuka |
+| `desktop/src/` | UI desktop | `App.tsx` (sidebar, peer, transfer, toast), `pages/` (isi tiap halaman), `ui.tsx` (komponen bersama), `styles.css` (token desain) |
 
 ---
 
 ## 3. Catatan Keamanan & Status Hold
-- **Power-state di-hold:** `shutdown`, `hibernate`, dan tuning BIOS/WoL lanjutan sengaja ditunda dulu; fokus v0.4.0 adalah mematangkan seluruh engine sebelum UI Tauri.
+- **Power-state di-hold:** `shutdown`, `hibernate`, dan tuning BIOS/WoL lanjutan sengaja ditunda dulu; UI Tauri hanya menyediakan `lock`/`unlock`.
 - **`koyuki.term`:** hanya mengizinkan port `22` ke `127.0.0.1` (`ssh`, `ssh-proxy`, `ssh-stdio`).
 - **`koyuki.fs`:** `resolve_under_home()` wajib canonicalize dan cek `starts_with(home)`; `mkdir`/`rename` menolak `..`.
 - **`koyuki.app`:** URL dibatasi `http://` / `https://`; `launch` hanya dari allowlist `bridge-apps.json`.
