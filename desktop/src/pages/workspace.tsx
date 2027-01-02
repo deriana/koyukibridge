@@ -326,9 +326,31 @@ export function Screen({ ctx }: { ctx: Ctx }) {
     }
   };
 
+  const copyShot = async () => {
+    if (!shot) return;
+    await ctx.run("copy_image_to_clipboard", { dataUrl: shot.url }, "Screenshot copied to clipboard");
+  };
+
+  const saveShot = async () => {
+    if (!shot) return;
+    const outPath = await save({ defaultPath: `screenshot-${peer}.png` });
+    if (!outPath) return;
+    await ctx.run("save_data_url", { dataUrl: shot.url, outPath }, `Saved screenshot to ${outPath}`);
+  };
+
   return (
     <>
       <PageHead title="Remote Screen" sub={`Capture live screenshots of this PC or laptop · ${peerLine(ctx)}`}>
+        {shot && (
+          <>
+            <Btn icon="content_copy" onClick={() => void copyShot()}>
+              Copy screenshot
+            </Btn>
+            <Btn icon="download" onClick={() => void saveShot()}>
+              Save PNG
+            </Btn>
+          </>
+        )}
         <Btn icon="photo_camera" look="primary" disabled={!online || capturing} onClick={capture}>
           {capturing ? "Capturing..." : "Capture screenshot"}
         </Btn>

@@ -8,8 +8,8 @@ use koyukibridge::app::{
     load_chat_messages, load_deck_pages_json, save_deck_pages_json,
 };
 use koyukibridge::clip::{
-    ClipHistoryEntry, clear_history_at, default_history_path, delete_history_item_at, load_history,
-    pin_history_item_at,
+    ClipHistoryEntry, clear_history_at, copy_image_bytes_to_clipboard, default_history_path,
+    delete_history_item_at, load_history, pin_history_item_at,
 };
 use koyukibridge::config::{
     BridgeSettings, apply_setting_kv, default_config_path, load_settings, save_settings_to,
@@ -831,6 +831,31 @@ fn clear_clip(all: bool) -> Result<usize, String> {
     clear_history_at(&default_history_path(), !all).map_err(err_str)
 }
 
+fn decode_data_url_bytes(data_url: &str) -> Result<Vec<u8>, String> {
+    let b64 = data_url
+        .split_once(",")
+        .map(|(_, rest)| rest)
+        .unwrap_or(data_url)
+        .trim();
+    STANDARD.decode(b64).map_err(err_str)
+}
+
+#[tauri::command]
+async fn copy_image_to_clipboard(data_url: String) -> Result<(u32, u32), String> {
+    let bytes = decode_data_url_bytes(&data_url)?;
+    tokio::task::spawn_blocking(move || copy_image_bytes_to_clipboard(&bytes))
+        .await
+        .map_err(err_str)?
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn save_data_url(data_url: String, out_path: String) -> Result<u64, String> {
+    let bytes = decode_data_url_bytes(&data_url)?;
+    tokio::fs::write(&out_path, &bytes).await.map_err(err_str)?;
+    Ok(bytes.len() as u64)
+}
+
 #[tauri::command]
 fn get_settings() -> BridgeSettings {
     load_settings()
@@ -924,6 +949,8 @@ fn main() {
             pin_clip,
             rm_clip,
             clear_clip,
+            copy_image_to_clipboard,
+            save_data_url,
             get_settings,
             set_setting,
             set_peer_alias,

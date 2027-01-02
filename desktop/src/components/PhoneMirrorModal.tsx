@@ -47,6 +47,7 @@ export function PhoneMirrorModal({
   const [error, setError] = useState<string | null>(null);
   const [dims, setDims] = useState({ w: 720, h: 1280 });
   const [typeText, setTypeText] = useState("");
+  const [copiedHint, setCopiedHint] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -211,6 +212,19 @@ export function PhoneMirrorModal({
     setTypeText("");
   };
 
+  const copyFrame = async () => {
+    const canvas = canvasRef.current;
+    if (!canvas || canvas.width === 0 || canvas.height === 0) return;
+    try {
+      const dataUrl = canvas.toDataURL("image/png");
+      await invoke("copy_image_to_clipboard", { dataUrl });
+      setCopiedHint(true);
+      window.setTimeout(() => setCopiedHint(false), 1800);
+    } catch (err) {
+      setError(`Copy screenshot failed: ${err}`);
+    }
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="mirror-modal" onClick={(e) => e.stopPropagation()}>
@@ -223,6 +237,9 @@ export function PhoneMirrorModal({
             </div>
           </div>
           <div className="row tight">
+            <Btn icon="content_copy" look="sm" onClick={() => void copyFrame()}>
+              {copiedHint ? "Copied!" : "Copy shot"}
+            </Btn>
             <select
               className="field sm"
               aria-label="Mirror resolution"

@@ -376,6 +376,19 @@ impl LoopGuard {
     }
 }
 
+/// Decode any supported image bytes (PNG/JPEG/WebP/GIF) and place them onto the OS clipboard.
+pub fn copy_image_bytes_to_clipboard(bytes: &[u8]) -> Result<(u32, u32)> {
+    let rgba = image::load_from_memory(bytes)?.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut clipboard = Clipboard::new()?;
+    clipboard.set_image(ImageData {
+        width: width as usize,
+        height: height as usize,
+        bytes: Cow::Owned(rgba.into_raw()),
+    })?;
+    Ok((width, height))
+}
+
 /// Apply an incoming `koyuki.clip` packet (text, OTP, or PNG image) while suppressing echo.
 pub fn apply_incoming_clip(
     packet: &ClipPacket,

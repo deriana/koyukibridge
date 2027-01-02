@@ -140,6 +140,10 @@ function PhotoLightbox({
   };
 
   const displaySrc = fullSrc || (index === index ? initialThumb : "");
+  const copyPhoto = async () => {
+    if (!displaySrc) return;
+    await ctx.run("copy_image_to_clipboard", { dataUrl: displaySrc }, `Copied ${photo.name} to clipboard`);
+  };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -159,6 +163,9 @@ function PhotoLightbox({
             </span>
           </div>
           <div className="row tight">
+            <Btn icon="content_copy" look="sm" disabled={!displaySrc} onClick={() => void copyPhoto()}>
+              Copy
+            </Btn>
             <Btn icon="download" look="primary sm" disabled={saving} onClick={savePhoto}>
               {saving ? "Saving..." : "Save"}
             </Btn>
