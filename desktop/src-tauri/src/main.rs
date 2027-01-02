@@ -243,6 +243,28 @@ fn clear_timeline() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn clear_everything() -> Result<(), String> {
+    let mut errs = Vec::new();
+    if let Err(e) = clear_timeline_store() {
+        errs.push(format!("timeline: {e}"));
+    }
+    if let Err(e) = clear_chat_messages() {
+        errs.push(format!("chat: {e}"));
+    }
+    if let Err(e) = clear_history_at(&default_history_path(), false) {
+        errs.push(format!("clipboard: {e}"));
+    }
+    if let Err(e) = clear_notifs_at(&default_notifs_path()) {
+        errs.push(format!("notifications: {e}"));
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+#[tauri::command]
 fn reveal_path(path: String) -> Result<(), String> {
     let target = PathBuf::from(&path);
     if !target.exists() {
@@ -859,6 +881,7 @@ fn main() {
             clear_chat,
             list_timeline,
             clear_timeline,
+            clear_everything,
             reveal_path,
             open_url,
             list_apps,

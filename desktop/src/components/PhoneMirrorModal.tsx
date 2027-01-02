@@ -42,7 +42,7 @@ export function PhoneMirrorModal({
   const dragStartRef = useRef<{ x: number; y: number; at: number } | null>(null);
   const gotKeyRef = useRef(false);
 
-  const [quality, setQuality] = useState<"high" | "low">("high");
+  const [quality, setQuality] = useState<"native" | "1080p" | "720p" | "540p" | "480p">("1080p");
   const [status, setStatus] = useState("Waiting for screen share approval on phone...");
   const [error, setError] = useState<string | null>(null);
   const [dims, setDims] = useState({ w: 720, h: 1280 });
@@ -223,9 +223,19 @@ export function PhoneMirrorModal({
             </div>
           </div>
           <div className="row tight">
-            <Btn look="sm soft" onClick={() => setQuality((q) => (q === "high" ? "low" : "high"))}>
-              {quality === "high" ? "HD" : "Lite"}
-            </Btn>
+            <select
+              className="field sm"
+              aria-label="Mirror resolution"
+              style={{ width: "auto", flex: "none" }}
+              value={quality}
+              onChange={(e) => setQuality(e.target.value as "native" | "1080p" | "720p" | "540p" | "480p")}
+            >
+              <option value="native">Native</option>
+              <option value="1080p">1080p</option>
+              <option value="720p">720p</option>
+              <option value="540p">540p</option>
+              <option value="480p">480p</option>
+            </select>
             <Btn icon="close" look="sm danger" onClick={onClose}>
               Close
             </Btn>

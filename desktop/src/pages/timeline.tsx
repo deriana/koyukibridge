@@ -128,6 +128,21 @@ export function Timeline({ ctx }: { ctx: Ctx }) {
     }
   };
 
+  const clearEverything = async () => {
+    const ok = await confirm(
+      "Clear EVERYTHING on this PC (Timeline, Device Chat, Clipboard history including pinned, and Mirrored Notifications)? Paired devices and settings are kept.",
+      {
+        title: "Clear everything",
+        kind: "warning",
+        okLabel: "Clear everything",
+      },
+    );
+    if (!ok) return;
+    if (await ctx.run("clear_everything", {}, "Cleared all history, chat, clipboard & notifications")) {
+      void history.reload();
+    }
+  };
+
   const reveal = async (path: string) => {
     try {
       await invoke("reveal_path", { path });
@@ -152,6 +167,13 @@ export function Timeline({ ctx }: { ctx: Ctx }) {
           onClick={() => void clearAll()}
         >
           Clear history
+        </Btn>
+        <Btn
+          icon="delete_sweep"
+          look="danger"
+          onClick={() => void clearEverything()}
+        >
+          Clear everything
         </Btn>
       </PageHead>
 

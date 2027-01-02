@@ -1,6 +1,6 @@
 // Pages about this device: SSH tunnels, automation rules and settings.
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { confirm, open } from "@tauri-apps/plugin-dialog";
 import type { AutomationRule, BridgeSettings, Ctx, PeerView } from "../types";
 import { Btn, Icon, PageHead, SkeletonRows, Status, Toggle, osName, useLoad } from "../ui";
 
@@ -241,6 +241,13 @@ export function Settings({ ctx }: { ctx: Ctx }) {
   const paths = useLoad(true, () => invoke<[string, string]>("get_paths"), []);
   const target = settings?.auto_backup_peer ?? "";
   const names = [...new Set([...ctx.peers.map((p) => p.record.name), target])].filter(Boolean);
+  const clearAllData = async () => {
+    const ok = await confirm(
+      "Clear all local Timeline history, Device Chat messages, Clipboard history (including pinned), and Mirrored Notifications on this PC? Paired devices and settings are kept.",
+      { title: "Clear everything", kind: "warning", okLabel: "Clear everything" },
+    );
+    if (ok) await ctx.run("clear_everything", {}, "Cleared all local history and notifications");
+  };
 
   return (
     <>
@@ -329,6 +336,18 @@ export function Settings({ ctx }: { ctx: Ctx }) {
                   {paths.data?.[0] ?? "bridge.toml"}
                 </span>
               </div>
+            </div>
+          </section>
+
+          <section className="card">
+            <h2>Data & privacy</h2>
+            <p className="sub">
+              Wipe all local Timeline history, Device Chat, Clipboard history (including pinned), and Mirrored Notifications on this PC. Your paired devices and settings stay intact.
+            </p>
+            <div className="row">
+              <Btn icon="delete_sweep" look="danger" onClick={() => void clearAllData()}>
+                Clear everything
+              </Btn>
             </div>
           </section>
         </div>

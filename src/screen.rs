@@ -30,8 +30,10 @@ const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenQuality {
+    Fhd,
     High,
     Low,
+    Eco,
 }
 
 impl ScreenQuality {
@@ -41,17 +43,33 @@ impl ScreenQuality {
             #[serde(default)]
             quality: String,
         }
-        serde_json::from_slice::<Meta>(meta_bytes)
+        let q = serde_json::from_slice::<Meta>(meta_bytes)
             .ok()
-            .filter(|m| m.quality.eq_ignore_ascii_case("low"))
-            .map(|_| Self::Low)
-            .unwrap_or(Self::High)
+            .map(|m| m.quality.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        match q.as_str() {
+            "1080p" | "fhd" | "ultra" => Self::Fhd,
+            "540p" | "low" => Self::Low,
+            "480p" | "eco" => Self::Eco,
+            _ => Self::High,
+        }
     }
 
     pub fn params(self) -> (u32, u32, u32, &'static str) {
         match self {
+            Self::Fhd => (1920, 1080, 30, "6M"),
             Self::High => (1280, 720, 30, "4M"),
             Self::Low => (960, 540, 20, "1500k"),
+            Self::Eco => (854, 480, 15, "900k"),
+        }
+    }
+
+    pub fn downgrade(self) -> Option<Self> {
+        match self {
+            Self::Fhd => Some(Self::High),
+            Self::High => Some(Self::Low),
+            Self::Low => Some(Self::Eco),
+            Self::Eco => None,
         }
     }
 }
@@ -716,7 +734,7 @@ where
             fps,
             &mut seq_cursor,
             !header_sent,
-            quality == ScreenQuality::High,
+            quality.downgrade().is_some(),
             frame_rx,
             cancel_rx.clone(),
             true,
@@ -728,11 +746,14 @@ where
         let _ = child.wait().await;
 
         match outcome {
-            Ok(StreamEnd::Downgrade) if quality == ScreenQuality::High => {
-                warn!("screen viewer lagged repeatedly — restarting capture in low quality");
-                quality = ScreenQuality::Low;
-                retries = 0;
-                continue;
+            Ok(StreamEnd::Downgrade) if quality.downgrade().is_some() => {
+                if let Some(lower) = quality.downgrade() {
+                    warn!("screen viewer lagged repeatedly — stepping down to {lower:?}");
+                    quality = lower;
+                    retries = 0;
+                    continue;
+                }
+                break;
             }
             Ok(StreamEnd::CaptureEnded) => {
                 if *cancel_rx.borrow() || !crate::config::load_settings().enable_screen_share {
@@ -874,5 +895,17 @@ mod tests {
         assert_eq!(pkt[4], 1);
         assert_eq!(&pkt[5..9], &42u32.to_be_bytes());
         assert_eq!(&pkt[9..], b"abc");
+    }
+
+    #[test]
+    fn screen_quality_parses_resolutions_and_steps_down() {
+        assert_eq!(ScreenQuality::from_meta(br#"{"quality":"1080p"}"#), ScreenQuality::Fhd);
+        assert_eq!(ScreenQuality::from_meta(br#"{"quality":"720p"}"#), ScreenQuality::High);
+        assert_eq!(ScreenQuality::from_meta(br#"{"quality":"540p"}"#), ScreenQuality::Low);
+        assert_eq!(ScreenQuality::from_meta(br#"{"quality":"480p"}"#), ScreenQuality::Eco);
+        assert_eq!(ScreenQuality::Fhd.downgrade(), Some(ScreenQuality::High));
+        assert_eq!(ScreenQuality::High.downgrade(), Some(ScreenQuality::Low));
+        assert_eq!(ScreenQuality::Low.downgrade(), Some(ScreenQuality::Eco));
+        assert_eq!(ScreenQuality::Eco.downgrade(), None);
     }
 }
