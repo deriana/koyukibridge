@@ -306,77 +306,10 @@ export function Clipboard({ ctx }: { ctx: Ctx }) {
   );
 }
 
-const PHOTO_PAGE = 60;
-const photoKey = (p: PhotoEntry) => `${p.id ?? ""}/${p.name}/${p.modified_unix}`;
-
-// A phone makes previews one by one, so ask for a few at a time.
-let freeSlots = 4;
-const waiting: (() => void)[] = [];
-async function withSlot<T>(job: () => Promise<T>): Promise<T> {
-  if (freeSlots > 0) freeSlots--;
-  else await new Promise<void>((resolve) => waiting.push(resolve));
-  try {
-    return await job();
-  } finally {
-    const next = waiting.shift();
-    if (next) next();
-    else freeSlots++;
-  }
-}
-
-/** One photo in the gallery. Its preview loads once it is scrolled into view. */
-function PhotoTile({ peer, photo, onPull }: { peer: string; photo: PhotoEntry; onPull: () => void }) {
-  const tile = useRef<HTMLButtonElement>(null);
-  const [src, setSrc] = useState("");
-  const [failed, setFailed] = useState(false);
-  const { name, id } = photo;
-  useEffect(() => {
-    let alive = true;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) return;
-      observer.disconnect();
-      void withSlot(async () => {
-        if (alive) setSrc(await invoke<string>("photo_thumb", { peer, name, id }));
-      }).catch(() => setFailed(true));
-    });
-    observer.observe(tile.current!);
-    return () => {
-      alive = false;
-      observer.disconnect();
-    };
-  }, [peer, name, id]);
-
-  return (
-    <button ref={tile} type="button" className="photo" title={`Save ${name} to this device`} onClick={onPull}>
-      <span className="photo-box">
-        {src ? <img src={src} alt="" /> : failed ? <span className="sub">No preview</span> : null}
-      </span>
-      <span className="mono truncate">{name}</span>
-      <span className="sub truncate">{`${formatTime(photo.modified_unix * 1000)} · ${formatBytes(photo.size)}`}</span>
-    </button>
-  );
-}
-
 export function Screen({ ctx }: { ctx: Ctx }) {
-  const { name: peer, online, settings } = ctx;
+  const { name: peer, online } = ctx;
   const [capturing, setCapturing] = useState(false);
   const [size, setSize] = useState("");
-  const [older, setOlder] = useState<PhotoEntry[]>([]);
-  const [atEnd, setAtEnd] = useState(false);
-  const [loadingOlder, setLoadingOlder] = useState(false);
-  const photos = useLoad(
-    online,
-    async () => {
-      const page = await invoke<PhotoEntry[]>("list_photos", { peer, limit: PHOTO_PAGE, offset: 0 });
-      setOlder([]);
-      setAtEnd(page.length < PHOTO_PAGE);
-      return page;
-    },
-    [peer],
-  );
-  const shown = [...(photos.data ?? []), ...older];
-  // The phone app has no screen capture.
-  const isPhone = ctx.peer !== null && osName(ctx.peer.record.os) === "android";
   const shot = ctx.shot?.peer === peer ? ctx.shot : null;
 
   const capture = async () => {
@@ -389,105 +322,35 @@ export function Screen({ ctx }: { ctx: Ctx }) {
       setCapturing(false);
     }
   };
-  const pull = async (photo: PhotoEntry) => {
-    const outPath = await save({ defaultPath: photo.name });
-    if (!outPath) return;
-    const job = () => invoke<number>("pull_photo", { peer, name: photo.name, id: photo.id, outPath });
-    if (await ctx.track(photo.name, "down", job)) ctx.notify("ok", `Pulled ${photo.name}`);
-  };
-  const loadOlder = async () => {
-    setLoadingOlder(true);
-    try {
-      const page = await invoke<PhotoEntry[]>("list_photos", { peer, limit: PHOTO_PAGE, offset: shown.length });
-      // A photo taken since the last page moves the others down, so some can come twice.
-      const known = new Set(shown.map(photoKey));
-      const fresh = page.filter((p) => !known.has(photoKey(p)));
-      setOlder([...older, ...fresh]);
-      setAtEnd(page.length < PHOTO_PAGE || fresh.length === 0);
-    } catch (err) {
-      ctx.notify("err", `Could not load older photos: ${err}`);
-    } finally {
-      setLoadingOlder(false);
-    }
-  };
 
   return (
     <>
-      <PageHead title="Screen & Photos" sub={`${isPhone ? "Photos on the phone" : "Live screenshots and backed-up photos"} · ${peerLine(ctx)}`}>
-        <Btn icon="refresh" disabled={!online || photos.loading} onClick={photos.reload}>
-          Refresh photos
+      <PageHead title="Remote Screen" sub={`Capture live screenshots of this PC or laptop · ${peerLine(ctx)}`}>
+        <Btn icon="photo_camera" look="primary" disabled={!online || capturing} onClick={capture}>
+          {capturing ? "Capturing..." : "Capture screenshot"}
         </Btn>
-        {!isPhone && (
-          <Btn icon="photo_camera" look="primary" disabled={!online || capturing} onClick={capture}>
-            {capturing ? "Capturing..." : "Capture screenshot"}
-          </Btn>
-        )}
       </PageHead>
 
       {!online ? (
         <Offline ctx={ctx} />
       ) : (
-        <>
-          {!isPhone && (
-            <section className="card">
-              <div className="between">
-                <h2>Remote screen</h2>
-                {shot && <span className="sub">{[`Captured ${formatTime(shot.at)}`, size].filter(Boolean).join(" · ")}</span>}
-              </div>
-              <div className="shot">
-                {shot ? (
-                  <img
-                    src={shot.url}
-                    alt={`Screen of ${peer}`}
-                    onLoad={(e) => setSize(`${e.currentTarget.naturalWidth}x${e.currentTarget.naturalHeight}`)}
-                  />
-                ) : (
-                  <span className="sub">Capture a screenshot to see the peer's screen.</span>
-                )}
-              </div>
-            </section>
-          )}
-
-          <div className="cols side">
-            <section className="card flush">
-              <div className="between">
-                <h2>Photos & backups</h2>
-                <span className="sub">{isPhone ? "All photos on the phone" : "Pictures and the backup folder"}</span>
-              </div>
-              {shown.length ? (
-                <div className="photos">
-                  {shown.map((photo) => (
-                    <PhotoTile key={photoKey(photo)} peer={peer} photo={photo} onPull={() => pull(photo)} />
-                  ))}
-                  {!atEnd && (
-                    <Btn look="block" disabled={loadingOlder} onClick={loadOlder}>
-                      {loadingOlder ? "Loading..." : "Load older photos"}
-                    </Btn>
-                  )}
-                </div>
-              ) : (
-                <Status load={photos} what="photos" empty={isPhone ? `No photos on ${peer}.` : `No photos in Pictures or the backup folder on ${peer}.`} />
-              )}
-            </section>
-
-            {settings && (
-              <section className="card">
-                <div className="between">
-                  <h2>LAN auto-backup</h2>
-                  <span className={`badge ${settings.auto_backup_lan ? "t-ok" : "sub"}`}>{settings.auto_backup_lan ? "ENABLED" : "DISABLED"}</span>
-                </div>
-                <div className="between">
-                  <span className="sub">Target peer</span>
-                  <span className="mono truncate">{settings.auto_backup_peer ?? "not set"}</span>
-                </div>
-                <p className="sub">Sends new images from this device's Pictures folder while the target peer is on the same LAN.</p>
-                <Btn icon="settings" onClick={() => ctx.go("settings")}>
-                  Backup settings
-                </Btn>
-              </section>
+        <section className="card">
+          <div className="between">
+            <h2>Live screenshot</h2>
+            {shot && <span className="sub">{[`Captured ${formatTime(shot.at)}`, size].filter(Boolean).join(" · ")}</span>}
+          </div>
+          <div className="shot">
+            {shot ? (
+              <img
+                src={shot.url}
+                alt={`Screen of ${peer}`}
+                onLoad={(e) => setSize(`${e.currentTarget.naturalWidth}x${e.currentTarget.naturalHeight}`)}
+              />
+            ) : (
+              <span className="sub">Click Capture screenshot to view the remote screen.</span>
             )}
           </div>
-        </>
+        </section>
       )}
     </>
   );

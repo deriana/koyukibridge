@@ -32,6 +32,7 @@ export interface SysStats {
   disk_total_gb: number;
   battery_percent: number | null;
   gpu: string | null;
+  device_kind?: "phone" | "laptop" | "desktop" | string;
 }
 
 export interface BridgeCaps {
@@ -39,6 +40,50 @@ export interface BridgeCaps {
   os: string;
   can_unlock: boolean;
   features: string[];
+  device_kind?: "phone" | "laptop" | "desktop" | string;
+}
+
+export interface NowPlaying {
+  active: boolean;
+  playing: boolean;
+  title: string;
+  artist: string;
+  album: string;
+  app: string;
+  position_ms: number;
+  duration_ms: number;
+  artwork_b64: string;
+}
+
+export interface PhoneControlStatus {
+  ring_mode: "normal" | "vibrate" | "silent" | string;
+  media_volume: number;
+  ring_volume: number;
+  dnd: boolean;
+  brightness: number;
+  flashlight: boolean;
+  can_control_flashlight: boolean;
+  accessibility_enabled: boolean;
+}
+
+export interface DeckTile {
+  id: string;
+  label: string;
+  sub?: string;
+  kind: "combo" | "media" | "app" | "url" | "lock";
+  value: string;
+  icon?: string;
+}
+
+export interface DeckPage {
+  id: string;
+  name: string;
+  tiles: DeckTile[];
+}
+
+export interface PhotoAlbum {
+  name: string;
+  count: number;
 }
 
 export interface FsEntry {
@@ -54,6 +99,7 @@ export interface PhotoEntry {
   id?: string;
   size: number;
   modified_unix: number;
+  album?: string;
 }
 
 export interface PhoneAppEntry {
@@ -115,6 +161,7 @@ export interface BridgeSettings {
   auto_backup_peer: string | null;
   theme_sync: boolean;
   scrcpy_dir: string | null;
+  device_kind: string | null;
 }
 
 export type AutomationRule = {
@@ -139,14 +186,16 @@ export interface Shot {
 
 export type TabId =
   | "control"
+  | "notifications"
+  | "messages"
+  | "photos"
   | "files"
   | "clipboard"
-  | "notifications"
   | "screen"
   | "monitor"
   | "apps"
+  | "deck"
   | "terminal"
-  | "automation"
   | "settings";
 
 /** What every page gets from the app shell. */
@@ -156,6 +205,8 @@ export interface Ctx {
   /** Name of the selected peer, empty when there is none. */
   name: string;
   online: boolean;
+  isPhone: boolean;
+  peerDeviceKind: "phone" | "laptop" | "desktop";
   ipcError: string | null;
   settings: BridgeSettings | null;
   saveSetting: (key: keyof BridgeSettings, value: string) => void;
@@ -169,5 +220,6 @@ export interface Ctx {
   pickAndSend: () => Promise<void>;
   shot: Shot | null;
   setShot: (shot: Shot) => void;
+  openPhoneMirror: () => void;
   go: (tab: TabId) => void;
 }

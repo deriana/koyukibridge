@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { AutomationRule, BridgeSettings, Ctx, PeerView } from "../types";
-import { Btn, Icon, PageHead, Status, Toggle, osName, useLoad } from "../ui";
+import { Btn, Icon, PageHead, SkeletonRows, Status, Toggle, osName, useLoad } from "../ui";
 
 const FIRST_PORT = 2222;
 
@@ -206,7 +206,7 @@ export function Automation({ ctx }: { ctx: Ctx }) {
   );
 }
 
-type Flag = { [K in keyof BridgeSettings]: BridgeSettings[K] extends boolean ? K : never }[keyof BridgeSettings];
+type Flag = NonNullable<{ [K in keyof BridgeSettings]: BridgeSettings[K] extends boolean ? K : never }[keyof BridgeSettings]>;
 
 function Switch({ ctx, settings, flag, label, text }: { ctx: Ctx; settings: BridgeSettings; flag: Flag; label: string; text: string }) {
   return (
@@ -252,13 +252,25 @@ export function Settings({ ctx }: { ctx: Ctx }) {
 
       {!settings ? (
         <section className="card">
-          <div className="empty">Loading bridge.toml...</div>
+          <SkeletonRows count={4} />
         </section>
       ) : (
         <div className="cols even">
           <section className="card">
             <h2>General & notifications</h2>
             <div className="list">
+              <label className="field-label">
+                This device icon (device_kind)
+                <select
+                  className="field"
+                  value={settings.device_kind ?? "auto"}
+                  onChange={(e) => ctx.saveSetting("device_kind", e.target.value)}
+                >
+                  <option value="auto">Auto-detect (battery → Laptop, else Desktop)</option>
+                  <option value="desktop">Desktop Monitor</option>
+                  <option value="laptop">Laptop</option>
+                </select>
+              </label>
               <Switch ctx={ctx} settings={settings} flag="theme_sync" label="Theme sync" text="Accept theme.json palettes from koyukishell" />
               <Switch ctx={ctx} settings={settings} flag="enable_notify" label="Desktop notifications" text="Alerts for codes, drops and messages from peers" />
               <Switch ctx={ctx} settings={settings} flag="enable_remote_input" label="Remote input (Deck)" text="Allow touchpad, keyboard and shortcuts from paired phones" />

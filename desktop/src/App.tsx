@@ -1,24 +1,45 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentType } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { IconName } from "./icons";
-import { Applications, Control, Monitor } from "./pages/peer";
+import { PhoneMirrorModal } from "./components/PhoneMirrorModal";
+import { Deck } from "./pages/deck";
+import { Messages } from "./pages/messages";
 import { Notifications } from "./pages/notifications";
+import { Applications, Control, Monitor } from "./pages/peer";
+import { Photos } from "./pages/photos";
+import { Settings, Terminal } from "./pages/system";
 import { Clipboard, Files, Screen } from "./pages/workspace";
-import { Automation, Settings, Terminal } from "./pages/system";
 import type { ActiveCall, BridgeSettings, Ctx, PeerView, Shot, TabId, Transfer } from "./types";
-import { Btn, Icon, formatBytes } from "./ui";
+import { Btn, Icon, Skeleton, deviceIcon, formatBytes, inferDeviceKind } from "./ui";
 
-const NAV: { group: string; items: { id: TabId; label: string; icon: IconName }[] }[] = [
-  { group: "DEVICES", items: [{ id: "control", label: "Devices & Control", icon: "devices" }] },
+const PHONE_NAV: { group: string; items: { id: TabId; label: string; icon: IconName }[] }[] = [
   {
-    group: "WORKSPACE",
+    group: "PHONE",
     items: [
+      { id: "control", label: "Home", icon: "home" },
+      { id: "notifications", label: "Notifications", icon: "notifications" },
+      { id: "messages", label: "Messages", icon: "chat" },
+      { id: "photos", label: "Photos", icon: "photo_library" },
       { id: "files", label: "Files & Drop", icon: "folder_open" },
       { id: "clipboard", label: "Clipboard & OTP", icon: "content_paste" },
-      { id: "notifications", label: "Notifications", icon: "notifications" },
-      { id: "screen", label: "Screen & Photos", icon: "screenshot_monitor" },
+      { id: "apps", label: "Apps & Mirror", icon: "apps" },
+      { id: "deck", label: "Control Deck", icon: "grid_view" },
+    ],
+  },
+  { group: "PREFERENCES", items: [{ id: "settings", label: "Settings", icon: "settings" }] },
+];
+
+const PC_NAV: { group: string; items: { id: TabId; label: string; icon: IconName }[] }[] = [
+  {
+    group: "DEVICE",
+    items: [
+      { id: "control", label: "Home", icon: "home" },
+      { id: "files", label: "Files & Drop", icon: "folder_open" },
+      { id: "clipboard", label: "Clipboard & OTP", icon: "content_paste" },
+      { id: "screen", label: "Remote Screen", icon: "screenshot_monitor" },
+      { id: "photos", label: "Photos", icon: "photo_library" },
     ],
   },
   {
@@ -27,7 +48,7 @@ const NAV: { group: string; items: { id: TabId; label: string; icon: IconName }[
       { id: "monitor", label: "System Monitor", icon: "monitoring" },
       { id: "apps", label: "Applications", icon: "apps" },
       { id: "terminal", label: "Terminal & SSH", icon: "terminal" },
-      { id: "automation", label: "Automation", icon: "bolt" },
+      { id: "deck", label: "Control Deck", icon: "grid_view" },
     ],
   },
   { group: "PREFERENCES", items: [{ id: "settings", label: "Settings", icon: "settings" }] },
@@ -35,14 +56,16 @@ const NAV: { group: string; items: { id: TabId; label: string; icon: IconName }[
 
 const PAGES: Record<TabId, ComponentType<{ ctx: Ctx }>> = {
   control: Control,
+  notifications: Notifications,
+  messages: Messages,
+  photos: Photos,
   files: Files,
   clipboard: Clipboard,
-  notifications: Notifications,
   screen: Screen,
   monitor: Monitor,
   apps: Applications,
+  deck: Deck,
   terminal: Terminal,
-  automation: Automation,
   settings: Settings,
 };
 
@@ -58,6 +81,7 @@ export default function App() {
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [shot, setShot] = useState<Shot | null>(null);
   const [calls, setCalls] = useState<ActiveCall[]>([]);
+  const [mirrorPeer, setMirrorPeer] = useState<string | null>(null);
   const [toast, setToast] = useState<{ id: number; kind: "ok" | "err" | "info"; text: string } | null>(null);
   const nextId = useRef(1);
 
@@ -132,7 +156,7 @@ export default function App() {
     const id = nextId.current++;
     const update = (change: Partial<Transfer>) =>
       setTransfers((all) => all.map((t) => (t.id === id ? { ...t, ...change } : t)));
-    setTransfers((all) => [{ id, name: file, direction, state: "active" as const, detail: "" }, ...all].slice(0, 8));
+    setTransfers((all) => [{ id, name: file, direction, state: "active" as const, detail: "" }, ...all].slice(0, 12));
     try {
       update({ state: "done", detail: formatBytes(await job()) });
       return true;
@@ -146,7 +170,6 @@ export default function App() {
   const sendFiles: Ctx["sendFiles"] = async (paths) => {
     if (!name) return;
     let sent = 0;
-    // One at a time: the peer accepts a single drop stream at once.
     for (const filePath of paths) {
       const ok = await track(baseName(filePath), "up", async () => {
         const [, bytes] = await invoke<[number, number]>("drop_file", { peer: name, filePath });
@@ -163,6 +186,16 @@ export default function App() {
   };
 
   const peer = peers.find((p) => p.record.name === name) ?? null;
+  const peerDeviceKind = inferDeviceKind(peer);
+  const isPhone = peerDeviceKind === "phone";
+  const nav = useMemo(() => (isPhone ? PHONE_NAV : PC_NAV), [isPhone]);
+
+  // Keep selected tab valid when switching between Phone and PC peers.
+  useEffect(() => {
+    const valid = nav.some((g) => g.items.some((it) => it.id === tab));
+    if (!valid) setTab("control");
+  }, [nav, tab]);
+
   const onlineIds = new Set(peers.filter((p) => p.presence.state === "online").map((p) => p.record.node_id));
   const activeCalls = calls.filter((c) => onlineIds.has(c.from_node_id));
   const handleCallAction = async (call: ActiveCall, action: "decline" | "silence") => {
@@ -171,11 +204,14 @@ export default function App() {
       loadCalls();
     }
   };
+
   const ctx: Ctx = {
     peers,
     peer,
     name,
     online: peer?.presence.state === "online",
+    isPhone,
+    peerDeviceKind,
     ipcError,
     settings,
     saveSetting,
@@ -188,6 +224,9 @@ export default function App() {
     pickAndSend,
     shot,
     setShot,
+    openPhoneMirror: () => {
+      if (name && isPhone) setMirrorPeer(name);
+    },
     go: setTab,
   };
   const Page = PAGES[tab];
@@ -205,14 +244,21 @@ export default function App() {
 
         <div className="rail-scroll">
           <div className="rail-group">
-            <div className="rail-label">Peers</div>
-            {peers.length === 0 && (
+            <div className="rail-label">Devices</div>
+            {!peersLoaded && (
+              <div className="stack" style={{ gap: 6, padding: "4px" }}>
+                <Skeleton width="100%" height={32} radius={8} />
+                <Skeleton width="100%" height={32} radius={8} />
+              </div>
+            )}
+            {peersLoaded && peers.length === 0 && (
               <div className="sub" style={{ padding: "4px" }}>
-                {!peersLoaded ? "Loading peers..." : ipcError ? "koyukid is not reachable." : "No paired devices yet. Pair one with the koyuki CLI."}
+                {ipcError ? "koyukid is not reachable." : "No paired devices yet. Pair one with the koyuki CLI."}
               </div>
             )}
             {peers.map((p) => {
               const online = p.presence.state === "online";
+              const kind = inferDeviceKind(p);
               return (
                 <button
                   key={p.record.node_id}
@@ -221,6 +267,7 @@ export default function App() {
                   aria-pressed={p.record.name === name}
                   onClick={() => setName(p.record.name)}
                 >
+                  <Icon name={deviceIcon(kind)} size={16} />
                   <span className={`dot ${online ? "on" : ""}`} aria-hidden="true" />
                   <span className="truncate">{p.record.name}</span>
                   <span className="mono">
@@ -236,7 +283,7 @@ export default function App() {
           </div>
 
           <nav aria-label="Main navigation" className="rail-scroll" style={{ flex: "none", overflow: "visible", margin: 0, padding: 0 }}>
-            {NAV.map(({ group, items }) => (
+            {nav.map(({ group, items }) => (
               <div className="rail-group" key={group}>
                 <div className="rail-label">{group}</div>
                 {items.map((item) => (
@@ -267,46 +314,42 @@ export default function App() {
         {ipcError && (
           <div className="notice" role="alert">
             <Icon name="error" />
-            {`Cannot reach koyukid: ${ipcError}`}
+            <span>{`Cannot reach koyukid: ${ipcError}`}</span>
           </div>
         )}
         {activeCalls.map((call) => (
-          <section className="card marked" role="alert" key={`${call.from_node_id}:${call.key}`}>
-            <div className="between" style={{ flexWrap: "wrap" }}>
-              <div className="row" style={{ gap: 12 }}>
-                <span className="icon-box">
-                  <Icon name="call" size={20} />
-                </span>
+          <section className="card marked" key={`${call.from_node_id}:${call.key}`} role="alert">
+            <div className="between" style={{ flexWrap: "wrap", gap: 12 }}>
+              <div className="row">
+                <Icon name="call" className="accent" />
                 <div>
-                  <div className="row">
-                    <h3>{call.caller}</h3>
-                    <span className="badge soft">{call.app}</span>
-                  </div>
-                  <span className="sub">{`Incoming call on ${call.from_name}`}</span>
+                  <h3>{`${call.caller} is calling`}</h3>
+                  <div className="sub">{`${call.app} · ${call.from_name}`}</div>
                 </div>
               </div>
-              <div className="row">
-                <Btn icon="volume_off" onClick={() => handleCallAction(call, "silence")}>
-                  Senyapkan
+              <div className="row tight">
+                <Btn icon="volume_off" onClick={() => void handleCallAction(call, "silence")}>
+                  Silence
                 </Btn>
                 {call.can_decline && (
-                  <Btn icon="call_end" look="danger" onClick={() => handleCallAction(call, "decline")}>
-                    Tolak
+                  <Btn icon="call_end" look="danger" onClick={() => void handleCallAction(call, "decline")}>
+                    Decline
                   </Btn>
                 )}
               </div>
             </div>
           </section>
         ))}
-        {/* A new key per peer drops the old peer's data and any answer still on its way. */}
-        <Page key={`${tab}:${name}`} ctx={ctx} />
+        <Page ctx={ctx} />
       </main>
 
+      {mirrorPeer && <PhoneMirrorModal peer={mirrorPeer} onClose={() => setMirrorPeer(null)} />}
+
       {toast && (
-        <div className="toast" role="status" key={toast.id}>
+        <div className="toast" role="status" aria-live="polite" key={toast.id}>
           <Icon
-            name={toast.kind === "err" ? "error" : toast.kind === "info" ? "info" : "check_circle"}
-            className={`t-${toast.kind}`}
+            name={toast.kind === "ok" ? "check_circle" : toast.kind === "err" ? "error" : "info"}
+            className={toast.kind === "ok" ? "t-ok" : toast.kind === "err" ? "t-err" : "t-info"}
           />
           <span>{toast.text}</span>
           <button type="button" aria-label="Dismiss" onClick={() => setToast(null)}>

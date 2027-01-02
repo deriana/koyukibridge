@@ -4,8 +4,25 @@ import type { FormEvent, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { IconName } from "../icons";
-import type { BridgeCaps, Ctx, MirrorView, PhoneAppEntry, SysStats } from "../types";
-import { Btn, Icon, Meter, Offline, PageHead, Status, osName, peerLine, percent, useLoad } from "../ui";
+import type { BridgeCaps, Ctx, MirrorView, MirroredNotif, NowPlaying, PhoneAppEntry, PhoneControlStatus, SysStats } from "../types";
+import {
+  Btn,
+  DeviceFrame,
+  Icon,
+  Meter,
+  Offline,
+  PageHead,
+  Skeleton,
+  Status,
+  formatDuration,
+  formatLastSeen,
+  formatTime,
+  inferDeviceKind,
+  osName,
+  peerLine,
+  percent,
+  useLoad,
+} from "../ui";
 
 const MEDIA: { action: string; label: string; icon: IconName }[] = [
   { action: "prev", label: "Prev", icon: "skip_previous" },
@@ -68,12 +85,45 @@ export function Control({ ctx }: { ctx: Ctx }) {
   const stats = useStats(ctx);
   const caps = useCaps(ctx);
   const apps = useApps(ctx);
+  const wallpaper = useLoad(
+    ctx.online,
+    () => invoke<string>("get_wallpaper", { peer: ctx.name, maxDim: 480 }).catch(() => ""),
+    [ctx.name],
+  );
+  const peerMedia = useLoad(
+    ctx.online,
+    () => invoke<NowPlaying>("get_now_playing", { peer: ctx.name }).catch(() => null),
+    [ctx.name],
+  );
+  const localMedia = useLoad(true, () => invoke<NowPlaying>("get_local_now_playing").catch(() => null), []);
+  const phoneControls = useLoad(
+    ctx.online && ctx.isPhone,
+    () => invoke<PhoneControlStatus>("get_phone_controls", { peer: ctx.name }).catch(() => null),
+    [ctx.name, ctx.isPhone],
+  );
+  const recentNotifs = useLoad(
+    ctx.isPhone,
+    () => invoke<MirroredNotif[]>("list_notifs", { limit: 4 }).catch(() => [] as MirroredNotif[]),
+    [ctx.name, ctx.isPhone],
+  );
+
   const [url, setUrl] = useState("");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
+  const [phoneText, setPhoneText] = useState("");
+  const [ringSound, setRingSound] = useState("default");
   const [ringing, setRinging] = useState(false);
   const ringTimer = useRef<number | null>(null);
-  const { name: peer, online, run } = ctx;
+  const { name: peer, online, isPhone, run } = ctx;
+
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      if (online) void peerMedia.reload();
+      void localMedia.reload();
+      if (isPhone) void recentNotifs.reload();
+    }, 5000);
+    return () => window.clearInterval(t);
+  }, [online, isPhone, peerMedia.reload, localMedia.reload, recentNotifs.reload]);
 
   useEffect(() => {
     return () => {
@@ -93,26 +143,35 @@ export function Control({ ctx }: { ctx: Ctx }) {
       setBody("");
     }
   };
+  const sendTypePhone = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!phoneText.trim()) return;
+    if (await run("type_on_phone", { peer, text: phoneText }, `Sent text to ${peer}`)) {
+      setPhoneText("");
+    }
+  };
   const refresh = () => {
     void stats.reload();
     void caps.reload();
     void apps.reload();
+    void wallpaper.reload();
+    void peerMedia.reload();
+    if (isPhone) void phoneControls.reload();
   };
 
   const presence = ctx.peer?.presence;
   const s = stats.data && readStats(stats.data);
+  const deviceKind = inferDeviceKind(ctx.peer, stats.data?.device_kind ?? caps.data?.device_kind);
   const features = caps.data?.features ?? null;
   const hasFeature = (feature: string) => features?.includes(feature) ?? false;
   const showLock = hasFeature("power_lock");
-  const showRing = features === null || hasFeature("app_ring");
   const canStopRing = hasFeature("ring_stop");
-  const ringSeconds = showLock ? 5 : 60;
-  const showMedia = hasFeature("remote_media");
-  const showApps = hasFeature("app_launch");
+  const ringSeconds = isPhone ? 60 : 5;
 
   const startRing = async () => {
-    if (await run("ring_peer", { peer, seconds: ringSeconds }, `Ringing ${peer} for ${ringSeconds} seconds`)) {
-      if (canStopRing) {
+    const sound = ringSound === "default" ? null : ringSound;
+    if (await run("ring_peer", { peer, seconds: ringSeconds, sound }, `Ringing ${peer} for ${ringSeconds}s`)) {
+      if (canStopRing || isPhone) {
         setRinging(true);
         if (ringTimer.current !== null) window.clearTimeout(ringTimer.current);
         ringTimer.current = window.setTimeout(() => setRinging(false), ringSeconds * 1000);
@@ -128,189 +187,456 @@ export function Control({ ctx }: { ctx: Ctx }) {
       }
     }
   };
+
+  const activeMedia = peerMedia.data?.active ? peerMedia.data : localMedia.data?.active ? localMedia.data : null;
+  const mediaTargetIsPeer = Boolean(peerMedia.data?.active);
+  const sendMediaCtrl = async (action: string) => {
+    if (mediaTargetIsPeer && online) {
+      await run("send_media", { peer, action }, `Media ${action} on ${peer}`);
+      void peerMedia.reload();
+    } else if (online && !isPhone) {
+      await run("send_media", { peer, action }, `Media ${action} on ${peer}`);
+    }
+  };
+
+  const setPhoneCtrl = async (action: string, value: number, msg: string) => {
+    if (await run("set_phone_control", { peer, action, value }, msg)) {
+      void phoneControls.reload();
+    }
+  };
+
+  const pc = phoneControls.data;
+
   return (
     <>
       <PageHead
-        title={peer || "Select a peer"}
+        title="Home"
         sub={
           ctx.peer
-            ? [osName(ctx.peer.record.os), online && presence?.path, online && presence?.rtt_ms !== undefined && `${presence.rtt_ms.toFixed(0)}ms latency`]
+            ? [peer, osName(ctx.peer.record.os), online ? `${presence?.path ?? "online"}${presence?.rtt_ms !== undefined ? ` · ${presence.rtt_ms.toFixed(0)}ms` : ""}` : formatLastSeen(presence?.last_seen_unix)]
                 .filter(Boolean)
                 .join(" · ")
-            : "Choose a device in the sidebar to see live stats and send actions."
-        }
-        badge={
-          ctx.peer && (
-            <span className="badge pill">
-              <span className={`dot ${online ? "on" : ""}`} />
-              {ctx.peer.presence.state}
-            </span>
-          )
+            : "Select a paired device in the sidebar."
         }
       >
         <Btn icon="refresh" disabled={!online || stats.loading} onClick={refresh}>
-          {stats.loading ? "Refreshing..." : "Refresh stats"}
+          {stats.loading ? "Refreshing..." : "Refresh"}
         </Btn>
         <Btn icon="upload_file" look="primary" disabled={!online} onClick={ctx.pickAndSend}>
           Drop file
         </Btn>
       </PageHead>
 
-      {!online ? (
+      {!ctx.peer ? (
         <Offline ctx={ctx} />
       ) : (
         <>
-          <section className="card">
-            <div className="between">
-              <h2>System snapshot</h2>
-              {caps.data && (
-                <span className="mono sub">{`Bridge v${caps.data.version} · ${caps.data.os} · can_unlock: ${caps.data.can_unlock}`}</span>
+          {/* Hero Device Card: Hardware mockup with real wallpaper + Now Playing */}
+          <section className="hero-card">
+            <div className="hero-device">
+              <DeviceFrame kind={deviceKind} wallpaper={wallpaper.data || undefined} loading={online && wallpaper.loading} />
+              <div className="hero-meta">
+                <h2 style={{ fontSize: 20, lineHeight: "26px" }}>{stats.data?.hostname || peer}</h2>
+                <span className="sub">
+                  {stats.data ? `${stats.data.cpu_info} · ${stats.data.os}` : osName(ctx.peer.record.os)}
+                </span>
+                <div className="row tight" style={{ marginTop: 4 }}>
+                  <span className="badge pill">
+                    <span className={`dot ${online ? "on" : ""}`} />
+                    {online
+                      ? `${presence?.path ?? "online"}${presence?.rtt_ms !== undefined ? ` · ${presence.rtt_ms.toFixed(0)}ms` : ""}`
+                      : formatLastSeen(presence?.last_seen_unix)}
+                  </span>
+                  {stats.data?.battery_percent !== null && stats.data?.battery_percent !== undefined && (
+                    <span className={`badge ${s?.batteryTone === "err" ? "t-err" : "t-ok"}`}>
+                      {`${stats.data.battery_percent}%`}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="hero-media">
+              {activeMedia ? (
+                <>
+                  <div className="row tight">
+                    <span className="badge soft">{mediaTargetIsPeer ? peer : "This PC"}</span>
+                    {activeMedia.app && <span className="sub">{activeMedia.app}</span>}
+                  </div>
+                  <div className="media-row">
+                    {activeMedia.artwork_b64 ? (
+                      <img
+                        src={`data:image/jpeg;base64,${activeMedia.artwork_b64}`}
+                        alt=""
+                        className="media-art"
+                      />
+                    ) : (
+                      <div className="media-art">
+                        <Icon name="music_note" size={22} className="accent" />
+                      </div>
+                    )}
+                    <div className="stack truncate" style={{ flex: 1, gap: 2 }}>
+                      <strong className="truncate">{activeMedia.title || "Now playing"}</strong>
+                      <span className="sub truncate">{activeMedia.artist || activeMedia.album || "Media session"}</span>
+                    </div>
+                    <div className="row tight">
+                      <Btn icon="skip_previous" look="sm" disabled={!online} onClick={() => void sendMediaCtrl("prev")} />
+                      <Btn icon="play_pause" look="sm primary" disabled={!online} onClick={() => void sendMediaCtrl("play_pause")} />
+                      <Btn icon="skip_next" look="sm" disabled={!online} onClick={() => void sendMediaCtrl("next")} />
+                    </div>
+                  </div>
+                  {activeMedia.duration_ms > 0 && (
+                    <div className="stack" style={{ gap: 4 }}>
+                      <Meter value={percent(activeMedia.position_ms, activeMedia.duration_ms)} />
+                      <div className="between">
+                        <span className="mono sub">{formatDuration(activeMedia.position_ms)}</span>
+                        <span className="mono sub">{formatDuration(activeMedia.duration_ms)}</span>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="row" style={{ gap: 12 }}>
+                  <div className="media-art">
+                    <Icon name="music_note" size={22} className="sub" />
+                  </div>
+                  <div className="stack" style={{ gap: 2 }}>
+                    <span style={{ fontWeight: 600 }}>Nothing playing</span>
+                    <span className="sub">Play music or video on your PC or phone to control it here.</span>
+                  </div>
+                </div>
               )}
             </div>
-            <Status load={stats} what="system stats" empty={false} />
-            {stats.data && s && (
-              <div className="tiles">
-                <Tile label="Host" value={stats.data.hostname}>
-                  <span className="sub">{stats.data.os}</span>
-                </Tile>
-                <Tile label="CPU load" value={stats.data.cpu_info}>
-                  {s.cpuPercent === null ? (
-                    <span className="sub">{stats.data.cpu_info.startsWith("load ") ? "1 min average" : "Device"}</span>
-                  ) : (
-                    <Meter value={s.cpuPercent} />
-                  )}
-                </Tile>
-                <Tile label="RAM usage" value={s.ram}>
-                  <Meter value={s.ramUsed} />
-                </Tile>
-                <Tile label="Disk free" value={s.disk}>
-                  <Meter value={s.diskUsed} tone={s.diskTone} />
-                </Tile>
-                {stats.data.battery_percent !== null && (
-                  <Tile label="Battery" value={`${stats.data.battery_percent}%`} tone={s.batteryTone}>
-                    <Meter value={stats.data.battery_percent} tone={s.batteryTone} />
-                  </Tile>
-                )}
-                {s.gpu && (
-                  <Tile label="GPU" value={s.gpu.name}>
-                    <span className="sub">{`${s.gpu.temp}°C · ${s.gpu.use}%`}</span>
-                  </Tile>
-                )}
-              </div>
-            )}
           </section>
 
-          <div className="cols wide-left">
-            <section className="card">
-              <h2>Quick actions</h2>
-              <div className="row">
-                {showLock && (
-                  <Btn icon="lock" onClick={() => run("send_power", { peer, action: "lock" }, `Locked ${peer}`)}>
-                    Lock screen
-                  </Btn>
-                )}
-                {caps.data?.can_unlock && (
-                  <Btn icon="lock_open" onClick={() => run("send_power", { peer, action: "unlock" }, `Unlocked ${peer}`)}>
-                    Unlock screen
-                  </Btn>
-                )}
-                {showRing &&
-                  (ringing ? (
-                    <Btn icon="stop" look="danger" onClick={stopRing}>
-                      Stop ringing
-                    </Btn>
-                  ) : (
-                    <Btn icon="notifications_active" onClick={startRing}>
-                      Ring device
-                    </Btn>
-                  ))}
-              </div>
-              {showMedia && (
-                <div className="section">
-                  <h3>Media controls</h3>
-                  <div className="row">
-                    {MEDIA.map((m) => (
-                      <Btn
-                        key={m.action}
-                        icon={m.icon}
-                        look={m.action === "play_pause" ? "soft" : ""}
-                        onClick={() => run("send_media", { peer, action: m.action }, `Sent ${m.label} to ${peer}`)}
-                      >
-                        {m.label}
-                      </Btn>
-                    ))}
-                  </div>
+          <div className="home-grid">
+            {/* Left column: Quick Actions + System Snapshot / Notifications preview */}
+            <div className="stack" style={{ gap: 16 }}>
+              <section className="card">
+                <div className="between">
+                  <h2>Quick actions</h2>
+                  {isPhone && (
+                    <select
+                      className="field sm"
+                      aria-label="Ringtone sound"
+                      style={{ width: "auto", flex: "none" }}
+                      value={ringSound}
+                      onChange={(e) => setRingSound(e.target.value)}
+                    >
+                      <option value="default">Ringtone: Phone default</option>
+                      <option value="alarm">Ringtone: Alarm</option>
+                      <option value="ringtone">Ringtone: Call ring</option>
+                      <option value="notification">Ringtone: Chime</option>
+                      <option value="custom">Ringtone: Custom file</option>
+                    </select>
+                  )}
                 </div>
-              )}
-              {showApps && (
-                <div className="section">
-                  <div className="between">
-                    <h3>Allowlisted apps</h3>
-                    <span className="mono sub">bridge-apps.json</span>
-                  </div>
-                  <Status load={apps} what="apps" empty={apps.data?.length === 0 && `No apps are allowed on ${peer}.`} />
-                  <div className="row">
-                    {apps.data?.map((alias) => (
-                      <button
-                        key={alias}
-                        type="button"
-                        className="btn mono"
-                        onClick={() => run("launch_app", { peer, alias }, `Launched ${alias} on ${peer}`)}
-                      >
-                        <Icon name={appIcon(alias)} size={16} className="accent" />
-                        {alias}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </section>
 
-            <section className="card">
-              <h2>Handoff & notify</h2>
-              <form className="stack" onSubmit={openUrl}>
-                <label className="sub" htmlFor="handoff-url">
-                  Open URL on peer
-                </label>
-                <div className="row nowrap">
+                {isPhone ? (
+                  <div className="qa-grid">
+                    <button type="button" className="qa-tile" disabled={!online} onClick={ctx.openPhoneMirror}>
+                      <Icon name="smartphone" size={20} className="accent" />
+                      <span className="qa-label">Mirror screen</span>
+                    </button>
+                    <button type="button" className="qa-tile" disabled={!online} onClick={ctx.pickAndSend}>
+                      <Icon name="upload_file" size={20} className="accent" />
+                      <span className="qa-label">Send files</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`qa-tile ${ringing ? "active" : ""}`}
+                      disabled={!online}
+                      onClick={ringing ? stopRing : startRing}
+                    >
+                      <Icon name={ringing ? "stop" : "notifications_active"} size={20} className={ringing ? "t-err" : "accent"} />
+                      <span className="qa-label">{ringing ? "Stop ringing" : "Find phone"}</span>
+                    </button>
+                    <button type="button" className="qa-tile" onClick={() => ctx.go("photos")}>
+                      <Icon name="photo_library" size={20} className="accent" />
+                      <span className="qa-label">Photos</span>
+                    </button>
+                    <button type="button" className="qa-tile" onClick={() => ctx.go("messages")}>
+                      <Icon name="chat" size={20} className="accent" />
+                      <span className="qa-label">Messages</span>
+                    </button>
+                    <button type="button" className="qa-tile" onClick={() => ctx.go("deck")}>
+                      <Icon name="grid_view" size={20} className="accent" />
+                      <span className="qa-label">Control Deck</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="qa-grid">
+                    <button type="button" className="qa-tile" disabled={!online} onClick={() => ctx.go("screen")}>
+                      <Icon name="screenshot_monitor" size={20} className="accent" />
+                      <span className="qa-label">View screen</span>
+                    </button>
+                    <button type="button" className="qa-tile" disabled={!online} onClick={ctx.pickAndSend}>
+                      <Icon name="upload_file" size={20} className="accent" />
+                      <span className="qa-label">Send files</span>
+                    </button>
+                    {showLock && (
+                      <button
+                        type="button"
+                        className="qa-tile"
+                        disabled={!online}
+                        onClick={() => run("send_power", { peer, action: "lock" }, `Locked ${peer}`)}
+                      >
+                        <Icon name="lock" size={20} className="accent" />
+                        <span className="qa-label">Lock screen</span>
+                      </button>
+                    )}
+                    {caps.data?.can_unlock && (
+                      <button
+                        type="button"
+                        className="qa-tile"
+                        disabled={!online}
+                        onClick={() => run("send_power", { peer, action: "unlock" }, `Unlocked ${peer}`)}
+                      >
+                        <Icon name="lock_open" size={20} className="accent" />
+                        <span className="qa-label">Unlock</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`qa-tile ${ringing ? "active" : ""}`}
+                      disabled={!online}
+                      onClick={ringing ? stopRing : startRing}
+                    >
+                      <Icon name={ringing ? "stop" : "notifications_active"} size={20} className={ringing ? "t-err" : "accent"} />
+                      <span className="qa-label">{ringing ? "Stop ringing" : "Ring PC"}</span>
+                    </button>
+                    <button type="button" className="qa-tile" onClick={() => ctx.go("terminal")}>
+                      <Icon name="terminal" size={20} className="accent" />
+                      <span className="qa-label">Terminal & SSH</span>
+                    </button>
+                  </div>
+                )}
+              </section>
+
+              {isPhone ? (
+                <section className="card">
+                  <div className="between">
+                    <h2>Notifications</h2>
+                    <Btn look="sm link" onClick={() => ctx.go("notifications")}>
+                      View all
+                    </Btn>
+                  </div>
+                  {recentNotifs.data?.length ? (
+                    <div className="stack" style={{ gap: 8 }}>
+                      {recentNotifs.data.map((n) => (
+                        <div key={`${n.from_node_id}:${n.key}`} className="tile">
+                          <div className="between">
+                            <span className="badge soft">{n.app}</span>
+                            <span className="sub">{formatTime(n.ts_ms)}</span>
+                          </div>
+                          <strong className="truncate">{n.title || n.app}</strong>
+                          {n.body && <span className="sub truncate">{n.body}</span>}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="sub">No notifications yet.</span>
+                  )}
+                </section>
+              ) : (
+                online && (
+                  <section className="card">
+                    <div className="between">
+                      <h2>System snapshot</h2>
+                      {caps.data && <span className="mono sub">{`v${caps.data.version} · ${caps.data.os}`}</span>}
+                    </div>
+                    {stats.loading && !stats.data ? (
+                      <div className="tiles">
+                        {Array.from({ length: 4 }).map((_, i) => (
+                          <div key={i} className="tile">
+                            <Skeleton width="45%" height={11} />
+                            <Skeleton width="75%" height={16} />
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      stats.data &&
+                      s && (
+                        <div className="tiles">
+                          <Tile label="CPU" value={stats.data.cpu_info}>
+                            {s.cpuPercent !== null && <Meter value={s.cpuPercent} />}
+                          </Tile>
+                          <Tile label="RAM" value={s.ram}>
+                            <Meter value={s.ramUsed} />
+                          </Tile>
+                          <Tile label="Disk free" value={s.disk}>
+                            <Meter value={s.diskUsed} tone={s.diskTone} />
+                          </Tile>
+                          {s.gpu && (
+                            <Tile label="GPU" value={s.gpu.name}>
+                              <span className="sub">{`${s.gpu.temp}°C · ${s.gpu.use}%`}</span>
+                            </Tile>
+                          )}
+                        </div>
+                      )
+                    )}
+                  </section>
+                )
+              )}
+            </div>
+
+            {/* Right column: Phone Controls + Type on Phone (or Handoff) + Timeline */}
+            <div className="stack" style={{ gap: 16 }}>
+              {isPhone && (
+                <>
+                  <section className="card">
+                    <div className="between">
+                      <h2>Phone controls</h2>
+                      {!online && <span className="sub">When connected</span>}
+                    </div>
+                    {online && pc ? (
+                      <>
+                        <div className="row">
+                          <Btn
+                            look={pc.ring_mode === "normal" ? "sm primary" : "sm"}
+                            onClick={() => void setPhoneCtrl("ring_mode", 2, "Phone set to Normal")}
+                          >
+                            Sound
+                          </Btn>
+                          <Btn
+                            look={pc.ring_mode === "vibrate" ? "sm primary" : "sm"}
+                            onClick={() => void setPhoneCtrl("ring_mode", 1, "Phone set to Vibrate")}
+                          >
+                            Vibrate
+                          </Btn>
+                          <Btn
+                            look={pc.ring_mode === "silent" ? "sm primary" : "sm"}
+                            onClick={() => void setPhoneCtrl("ring_mode", 0, "Phone set to Silent")}
+                          >
+                            Silent
+                          </Btn>
+                          <Btn
+                            icon="do_not_disturb"
+                            look={pc.dnd ? "sm primary" : "sm"}
+                            onClick={() => void setPhoneCtrl("dnd", pc.dnd ? 0 : 1, pc.dnd ? "DND off" : "DND on")}
+                          >
+                            DND
+                          </Btn>
+                          {pc.can_control_flashlight && (
+                            <Btn
+                              icon="flashlight_on"
+                              look={pc.flashlight ? "sm primary" : "sm"}
+                              onClick={() =>
+                                void setPhoneCtrl("flashlight", pc.flashlight ? 0 : 1, pc.flashlight ? "Flashlight off" : "Flashlight on")
+                              }
+                            >
+                              Torch
+                            </Btn>
+                          )}
+                        </div>
+                        <label className="stack" style={{ gap: 4 }}>
+                          <div className="between">
+                            <span className="sub">Media volume</span>
+                            <span className="mono sub">{`${pc.media_volume}%`}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={pc.media_volume}
+                            onChange={(e) => void setPhoneCtrl("media_volume", Number(e.target.value), `Phone volume ${e.target.value}%`)}
+                          />
+                        </label>
+                      </>
+                    ) : online ? (
+                      <Skeleton width="100%" height={36} />
+                    ) : (
+                      <span className="sub">Connect your phone to toggle DND, ringer, flashlight, and volume.</span>
+                    )}
+                  </section>
+
+                  <section className="card">
+                    <div className="between">
+                      <h2>Type on phone</h2>
+                      <Icon name="keyboard" size={16} className="sub" />
+                    </div>
+                    <form className="row nowrap" onSubmit={sendTypePhone}>
+                      <input
+                        className="field"
+                        disabled={!online}
+                        placeholder={online ? `Type onto ${peer}...` : "When connected"}
+                        value={phoneText}
+                        onChange={(e) => setPhoneText(e.target.value)}
+                      />
+                      <Btn type="submit" look="primary" disabled={!online || !phoneText.trim()}>
+                        Send
+                      </Btn>
+                    </form>
+                  </section>
+                </>
+              )}
+
+              <section className="card">
+                <h2>Handoff & notify</h2>
+                <form className="row nowrap" onSubmit={openUrl}>
                   <input
-                    id="handoff-url"
                     className="field"
                     type="url"
-                    placeholder="https://wiki.archlinux.org"
+                    disabled={!online}
+                    placeholder="Open https://... on peer"
                     value={url}
                     onChange={(e) => setUrl(e.target.value)}
                   />
-                  <Btn type="submit">Open</Btn>
-                </div>
-                <span className="sub">Only http:// and https:// links are allowed.</span>
-              </form>
-              <form className="section" onSubmit={sendNotification}>
-                <label className="sub" htmlFor="notify-title">
-                  Send desktop notification
-                </label>
-                <input
-                  id="notify-title"
-                  className="field"
-                  style={{ flex: "none" }}
-                  placeholder="Title"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                />
-                <div className="row nowrap">
+                  <Btn type="submit" disabled={!online || !url.trim()}>
+                    Open
+                  </Btn>
+                </form>
+                <form className="stack" style={{ gap: 6 }} onSubmit={sendNotification}>
                   <input
                     className="field"
-                    aria-label="Message body"
-                    placeholder="Message body"
-                    value={body}
-                    onChange={(e) => setBody(e.target.value)}
+                    disabled={!online}
+                    placeholder="Notification title"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
                   />
-                  <Btn type="submit" disabled={!title.trim()}>
-                    Send
+                  <div className="row nowrap">
+                    <input
+                      className="field"
+                      disabled={!online}
+                      placeholder="Message body"
+                      value={body}
+                      onChange={(e) => setBody(e.target.value)}
+                    />
+                    <Btn type="submit" disabled={!online || !title.trim()}>
+                      Send
+                    </Btn>
+                  </div>
+                </form>
+              </section>
+
+              <section className="card">
+                <div className="between">
+                  <h2>Timeline</h2>
+                  <Btn look="sm link" onClick={() => ctx.go("files")}>
+                    View all
                   </Btn>
                 </div>
-              </form>
-            </section>
+                {ctx.transfers.length === 0 ? (
+                  <span className="sub">Recent file transfers will appear here.</span>
+                ) : (
+                  <div className="stack" style={{ gap: 6 }}>
+                    {ctx.transfers.slice(0, 5).map((t) => (
+                      <div key={t.id} className="between">
+                        <div className="file truncate">
+                          <Icon
+                            name={t.direction === "up" ? "arrow_upward" : "arrow_downward"}
+                            size={15}
+                            className={t.state === "failed" ? "t-err" : "accent"}
+                          />
+                          <span className="mono truncate">{t.name}</span>
+                        </div>
+                        <span className="sub nowrap">{t.detail || t.state}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
           </div>
         </>
       )}
@@ -499,9 +825,12 @@ export function Applications({ ctx }: { ctx: Ctx }) {
     return (
       <>
         <PageHead
-          title="Applications & Phone Screen"
-          sub={`Mirror phone screen or open individual phone apps via scrcpy · ${peerLine(ctx)}`}
+          title="Apps & Phone Mirror"
+          sub={`Standard mirror works without USB debugging · scrcpy opens single app windows · ${peerLine(ctx)}`}
         >
+          <Btn icon="smartphone" look="primary" disabled={!ctx.online} onClick={ctx.openPhoneMirror}>
+            Mirror Screen (No USB)
+          </Btn>
           <select
             className="field sm"
             aria-label="Mirror quality"
@@ -509,19 +838,18 @@ export function Applications({ ctx }: { ctx: Ctx }) {
             value={lowQuality ? "low" : "auto"}
             onChange={(e) => setLowQuality(e.target.value === "low")}
           >
-            <option value="auto">Auto quality</option>
-            <option value="low">Low bandwidth (no audio)</option>
+            <option value="auto">ADB: Auto quality</option>
+            <option value="low">ADB: Low bandwidth</option>
           </select>
           <Btn icon="refresh" disabled={!ctx.online || phoneApps.loading} onClick={phoneApps.reload}>
             Refresh
           </Btn>
           <Btn
             icon="screenshot_monitor"
-            look="primary"
             disabled={!ctx.online || starting !== null}
             onClick={() => void openMirror(null)}
           >
-            {starting === "__screen__" ? "Connecting..." : "Open phone screen"}
+            {starting === "__screen__" ? "Connecting..." : "ADB scrcpy"}
           </Btn>
         </PageHead>
 
