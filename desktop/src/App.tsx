@@ -3,6 +3,8 @@ import type { ComponentType } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { IconName } from "./icons";
+import { PairModal } from "./components/PairModal";
+import type { PendingPairRequest } from "./components/PairModal";
 import { PhoneMirrorModal } from "./components/PhoneMirrorModal";
 import { Deck } from "./pages/deck";
 import { Messages } from "./pages/messages";
@@ -86,6 +88,8 @@ export default function App() {
   const [shot, setShot] = useState<Shot | null>(null);
   const [calls, setCalls] = useState<ActiveCall[]>([]);
   const [mirrorPeer, setMirrorPeer] = useState<string | null>(null);
+  const [pairOpen, setPairOpen] = useState(false);
+  const [incomingPairs, setIncomingPairs] = useState<PendingPairRequest[]>([]);
   const [toast, setToast] = useState<{ id: number; kind: "ok" | "err" | "info"; text: string } | null>(null);
   const nextId = useRef(1);
 
@@ -134,6 +138,28 @@ export default function App() {
     const timer = window.setInterval(loadCalls, 1500);
     return () => window.clearInterval(timer);
   }, [loadCalls]);
+
+  const loadIncomingPairs = useCallback(() => {
+    invoke<PendingPairRequest[]>("pair_list_incoming").then(setIncomingPairs, () => {});
+  }, []);
+
+  useEffect(() => {
+    loadIncomingPairs();
+    const timer = window.setInterval(loadIncomingPairs, 2000);
+    return () => window.clearInterval(timer);
+  }, [loadIncomingPairs]);
+
+  const respondIncomingPair = async (req: PendingPairRequest, accept: boolean) => {
+    try {
+      await invoke("pair_respond_incoming", { id: req.id, accept });
+      notify("ok", accept ? `Accepted pairing from ${req.from_name}` : `Declined ${req.from_name}`);
+      loadIncomingPairs();
+      if (accept) window.setTimeout(() => void loadPeers(), 1200);
+    } catch (err) {
+      notify("err", String(err));
+      loadIncomingPairs();
+    }
+  };
 
   const saveSetting: Ctx["saveSetting"] = (key, value) => {
     invoke<BridgeSettings>("set_setting", { key, value }).then(
@@ -278,7 +304,7 @@ export default function App() {
             )}
             {peersLoaded && peers.length === 0 && (
               <div className="sub" style={{ padding: "4px" }}>
-                {ipcError ? "koyukid is not reachable." : "No paired devices yet. Pair one with the koyuki CLI."}
+                {ipcError ? "koyukid is not reachable." : "No paired devices yet. Click Pair device below."}
               </div>
             )}
             {peers.map((p) => {
@@ -328,7 +354,10 @@ export default function App() {
           </nav>
         </div>
 
-        <div className="rail-foot">
+        <div className="rail-foot" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <Btn icon="add" look="block primary" onClick={() => setPairOpen(true)}>
+            Pair device
+          </Btn>
           <Btn icon="refresh" look="block" onClick={loadPeers}>
             Refresh peers
           </Btn>
@@ -342,6 +371,32 @@ export default function App() {
             <span>{`Cannot reach koyukid: ${ipcError}`}</span>
           </div>
         )}
+        {incomingPairs.map((req) => (
+          <section className="card marked" key={req.id} role="alert">
+            <div className="between" style={{ flexWrap: "wrap", gap: 12 }}>
+              <div className="row" style={{ gap: 12 }}>
+                <Icon name="qr_code" size={22} className="accent" />
+                <div>
+                  <h3>{`Pair request from ${req.from_name}`}</h3>
+                  <div className="sub">
+                    {`${req.from_os} · ${req.remote_addr} · Verify PIN matches: `}
+                    <strong className="mono accent" style={{ fontSize: 15, letterSpacing: "0.1em" }}>
+                      {req.pin.length === 6 ? `${req.pin.slice(0, 3)} ${req.pin.slice(3)}` : req.pin}
+                    </strong>
+                  </div>
+                </div>
+              </div>
+              <div className="row tight">
+                <Btn icon="check_circle" look="primary" onClick={() => void respondIncomingPair(req, true)}>
+                  Accept
+                </Btn>
+                <Btn icon="close" look="danger" onClick={() => void respondIncomingPair(req, false)}>
+                  Decline
+                </Btn>
+              </div>
+            </div>
+          </section>
+        ))}
         {activeCalls.map((call) => (
           <section className="card marked" key={`${call.from_node_id}:${call.key}`} role="alert">
             <div className="between" style={{ flexWrap: "wrap", gap: 12 }}>
@@ -369,6 +424,15 @@ export default function App() {
       </main>
 
       {mirrorPeer && <PhoneMirrorModal peer={mirrorPeer} onClose={() => setMirrorPeer(null)} />}
+
+      {pairOpen && (
+        <PairModal
+          pairedNodeIds={new Set(peers.map((p) => p.record.node_id))}
+          onPaired={() => void loadPeers()}
+          onNotify={notify}
+          onClose={() => setPairOpen(false)}
+        />
+      )}
 
       {toast && (
         <div className="toast" role="status" aria-live="polite" key={toast.id}>

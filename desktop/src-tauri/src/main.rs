@@ -20,6 +20,10 @@ use koyukibridge::notif::{
     ActiveCall, MirroredNotif, clear_notifs_at, default_notifs_path, load_active_calls,
     load_notifs, remove_notif_at,
 };
+use koyukibridge::pair_lan::{
+    LanPairService, LocalIdentity, NearbyDevice, PendingPairRequest, discover_nearby,
+    generate_6digit_code, redeem_short_code, request_nearby_pair,
+};
 use koyukibridge::photo::{PhotoAlbum, PhotoEntry};
 use koyukibridge::remote::{MediaAction, NowPlaying, collect_now_playing};
 use koyukibridge::rules::{AutomationRule, default_rules_path, load_rules_from, set_rule_enabled_at};
@@ -73,6 +77,16 @@ struct StandardPhoneMirrors {
     active: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
 }
 
+#[derive(Default)]
+struct LanPairState(Arc<tokio::sync::OnceCell<LanPairService>>);
+
+#[derive(Clone, Serialize)]
+struct PairSessionView {
+    ticket: String,
+    short_code: String,
+    expires_at_ms: u64,
+}
+
 #[derive(Clone, Serialize)]
 struct PhoneMirrorMetaEvent {
     id: String,
@@ -96,6 +110,126 @@ struct PhoneMirrorEndedEvent {
 
 fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+async fn resolve_local_identity() -> Result<LocalIdentity, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    let info = client.self_info().await.map_err(err_str)?;
+    let settings = load_settings();
+    let display_name = settings
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(info.meta.name);
+    Ok(LocalIdentity {
+        node_id: info.meta.node_id,
+        name: display_name,
+        os: std::env::consts::OS.to_string(),
+        device_kind: koyukibridge::sys::detect_device_kind(),
+    })
+}
+
+async fn ensure_lan_pair(holder: &Arc<tokio::sync::OnceCell<LanPairService>>) -> Result<LanPairService, String> {
+    let id = resolve_local_identity().await.ok();
+    let svc = holder
+        .get_or_try_init(|| async { LanPairService::start(id.clone()).await.map_err(err_str) })
+        .await?
+        .clone();
+    if let Some(id) = id {
+        svc.set_identity(id);
+    }
+    Ok(svc)
+}
+
+#[tauri::command]
+async fn pair_create_session(
+    lan_pair: tauri::State<'_, LanPairState>,
+    ttl_secs: Option<u64>,
+) -> Result<PairSessionView, String> {
+    let ttl = ttl_secs.unwrap_or(120).clamp(30, 300);
+    let client = build_ipc_client().map_err(err_str)?;
+    let resp = client.pair(ttl).await.map_err(err_str)?;
+    let short_code = generate_6digit_code();
+    let svc = ensure_lan_pair(&lan_pair.0).await?;
+    svc.register_short_code(short_code.clone(), resp.ticket.clone(), ttl);
+    let expires_at_ms = koyukibridge::clip::now_ms() + ttl * 1000;
+    Ok(PairSessionView {
+        ticket: resp.ticket,
+        short_code,
+        expires_at_ms,
+    })
+}
+
+#[tauri::command]
+async fn pair_join_ticket(ticket: String) -> Result<String, String> {
+    let clean = ticket.trim();
+    if clean.is_empty() {
+        return Err("Paste a koyuki1:... ticket first".into());
+    }
+    let client = build_ipc_client().map_err(err_str)?;
+    let rec = client.join(clean).await.map_err(err_str)?;
+    Ok(rec.name)
+}
+
+#[tauri::command]
+async fn pair_join_short_code(code: String) -> Result<String, String> {
+    let (_peer_hint, ticket) = redeem_short_code(&code).await.map_err(err_str)?;
+    let client = build_ipc_client().map_err(err_str)?;
+    let rec = client.join(&ticket).await.map_err(err_str)?;
+    Ok(rec.name)
+}
+
+#[tauri::command]
+async fn pair_discover_nearby(
+    lan_pair: tauri::State<'_, LanPairState>,
+) -> Result<Vec<NearbyDevice>, String> {
+    let id = resolve_local_identity().await?;
+    let _ = ensure_lan_pair(&lan_pair.0).await;
+    discover_nearby(&id.node_id, 1300).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pair_request_nearby(
+    addr: String,
+    tcp_port: u16,
+    pin: String,
+) -> Result<String, String> {
+    let id = resolve_local_identity().await?;
+    let ticket = request_nearby_pair(&addr, tcp_port, &id, &pin)
+        .await
+        .map_err(err_str)?;
+    let client = build_ipc_client().map_err(err_str)?;
+    let rec = client.join(&ticket).await.map_err(err_str)?;
+    Ok(rec.name)
+}
+
+#[tauri::command]
+async fn pair_list_incoming(
+    lan_pair: tauri::State<'_, LanPairState>,
+) -> Result<Vec<PendingPairRequest>, String> {
+    let svc = ensure_lan_pair(&lan_pair.0).await?;
+    Ok(svc.list_pending_requests())
+}
+
+#[tauri::command]
+async fn pair_respond_incoming(
+    lan_pair: tauri::State<'_, LanPairState>,
+    id: String,
+    accept: bool,
+) -> Result<(), String> {
+    let svc = ensure_lan_pair(&lan_pair.0).await?;
+    if accept {
+        let client = build_ipc_client().map_err(err_str)?;
+        let resp = client.pair(120).await.map_err(err_str)?;
+        if !svc.respond_pending(&id, Ok(resp.ticket)) {
+            return Err("Pair request already expired".into());
+        }
+    } else {
+        svc.respond_pending(&id, Err("Declined by user".into()));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -941,12 +1075,28 @@ fn set_peer_alias(node_id: String, alias: String) -> Result<BridgeSettings, Stri
 }
 
 fn main() {
+    let lan_pair_state = LanPairState::default();
+    let lan_pair_boot = lan_pair_state.0.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(SshProxies::default())
         .manage(MirrorSessions::default())
         .manage(StandardPhoneMirrors::default())
+        .manage(lan_pair_state)
+        .setup(move |_app| {
+            tauri::async_runtime::spawn(async move {
+                let _ = ensure_lan_pair(&lan_pair_boot).await;
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
+            pair_create_session,
+            pair_join_ticket,
+            pair_join_short_code,
+            pair_discover_nearby,
+            pair_request_nearby,
+            pair_list_incoming,
+            pair_respond_incoming,
             list_peers,
             get_sys_stats,
             get_caps,

@@ -6,6 +6,7 @@ pub mod fs;
 pub mod ipc;
 pub mod mirror;
 pub mod notif;
+pub mod pair_lan;
 pub mod photo;
 pub mod remote;
 pub mod rules;
