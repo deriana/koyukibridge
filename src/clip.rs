@@ -1,6 +1,7 @@
 //! Universal Clipboard + Auto-OTP over `koyuki.clip` with echo anti-loop protection.
 
 use crate::ipc::online_peers;
+use crate::store::{read_list, with_lock, write_list};
 use anyhow::{Result, anyhow};
 use arboard::{Clipboard, ImageData};
 use base64::Engine as _;
@@ -116,29 +117,27 @@ pub fn record_history_at(path: &Path, entry: ClipHistoryEntry) {
     if entry.text.trim().is_empty() {
         return;
     }
-    let mut items: Vec<ClipHistoryEntry> = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    if items.first().is_some_and(|head| head.text == entry.text) {
-        return;
-    }
-    items.insert(0, entry);
-    items.truncate(MAX_HISTORY_ITEMS);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_vec(&items) {
-        let _ = std::fs::write(path, json);
+    let saved = with_lock(path, || {
+        let mut items = read_list::<ClipHistoryEntry>(path);
+        if items.first().is_some_and(|head| head.text == entry.text) {
+            return Ok(());
+        }
+        items.insert(0, entry);
+        // Pinned items stay, however old they are.
+        while items.len() > MAX_HISTORY_ITEMS {
+            let Some(oldest) = items.iter().rposition(|e| !e.pinned) else { break };
+            items.remove(oldest);
+        }
+        write_list(path, &items)
+    });
+    if let Err(err) = saved {
+        warn!("clipboard history not saved: {err:#}");
     }
 }
 
 /// Read history in display order (pinned first, then newest), which is what history indexes refer to.
 fn read_history_sorted(path: &Path) -> Vec<ClipHistoryEntry> {
-    let mut items: Vec<ClipHistoryEntry> = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut items = read_list::<ClipHistoryEntry>(path);
     items.sort_by_key(|e| (!e.pinned, std::cmp::Reverse(e.ts_ms)));
     items
 }
@@ -149,46 +148,41 @@ pub fn load_history(limit: usize) -> Vec<ClipHistoryEntry> {
     items
 }
 
-pub fn save_history_at(path: &Path, items: &[ClipHistoryEntry]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, serde_json::to_vec(items)?)?;
-    Ok(())
-}
-
 pub fn pin_history_item_at(path: &Path, index: usize, pinned: bool) -> Result<()> {
-    let mut items = read_history_sorted(path);
-    let len = items.len();
-    let entry = items
-        .get_mut(index)
-        .ok_or_else(|| anyhow!("history index {index} out of range (len={len})"))?;
-    entry.pinned = pinned;
-    save_history_at(path, &items)
+    with_lock(path, || {
+        let mut items = read_history_sorted(path);
+        let len = items.len();
+        let entry = items
+            .get_mut(index)
+            .ok_or_else(|| anyhow!("history index {index} out of range (len={len})"))?;
+        entry.pinned = pinned;
+        write_list(path, &items)
+    })
 }
 
 pub fn delete_history_item_at(path: &Path, index: usize) -> Result<()> {
-    let mut items = read_history_sorted(path);
-    if index >= items.len() {
-        return Err(anyhow!("history index {index} out of range (len={})", items.len()));
-    }
-    items.remove(index);
-    save_history_at(path, &items)
+    with_lock(path, || {
+        let mut items = read_history_sorted(path);
+        if index >= items.len() {
+            return Err(anyhow!("history index {index} out of range (len={})", items.len()));
+        }
+        items.remove(index);
+        write_list(path, &items)
+    })
 }
 
 pub fn clear_history_at(path: &Path, keep_pinned: bool) -> Result<usize> {
-    let items: Vec<ClipHistoryEntry> = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let before = items.len();
-    let kept: Vec<_> = if keep_pinned {
-        items.into_iter().filter(|e| e.pinned).collect()
-    } else {
-        Vec::new()
-    };
-    save_history_at(path, &kept)?;
-    Ok(before.saturating_sub(kept.len()))
+    with_lock(path, || {
+        let items = read_list::<ClipHistoryEntry>(path);
+        let before = items.len();
+        let kept: Vec<_> = if keep_pinned {
+            items.into_iter().filter(|e| e.pinned).collect()
+        } else {
+            Vec::new()
+        };
+        write_list(path, &kept)?;
+        Ok(before.saturating_sub(kept.len()))
+    })
 }
 
 pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
@@ -334,6 +328,8 @@ fn find_otp_token(slice: &str) -> Option<String> {
 #[derive(Debug, Default)]
 pub struct LoopGuard {
     last_local_hash: Option<u64>,
+    /// The image on the clipboard that peers already have, or that came from one.
+    last_image_hash: Option<u64>,
     recent_remote: VecDeque<(u64, Instant)>,
 }
 
@@ -376,9 +372,30 @@ impl LoopGuard {
     }
 }
 
+fn hash_image(image: &ImageData<'_>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    image.width.hash(&mut hasher);
+    image.height.hash(&mut hasher);
+    image.bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Decode an image the right way up: a phone often only notes the rotation in the file.
+fn decode_upright(bytes: &[u8]) -> Result<image::RgbaImage> {
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    if let Some(orientation) = orientation {
+        img.apply_orientation(orientation);
+    }
+    Ok(img.to_rgba8())
+}
+
 /// Decode any supported image bytes (PNG/JPEG/WebP/GIF) and place them onto the OS clipboard.
 pub fn copy_image_bytes_to_clipboard(bytes: &[u8]) -> Result<(u32, u32)> {
-    let rgba = image::load_from_memory(bytes)?.to_rgba8();
+    let rgba = decode_upright(bytes)?;
     let (width, height) = rgba.dimensions();
     let mut clipboard = Clipboard::new()?;
     clipboard.set_image(ImageData {
@@ -390,21 +407,33 @@ pub fn copy_image_bytes_to_clipboard(bytes: &[u8]) -> Result<(u32, u32)> {
 }
 
 /// Apply an incoming `koyuki.clip` packet (text, OTP, or PNG image) while suppressing echo.
+/// Returns whether it changed the clipboard; the user can turn the sync off.
 pub fn apply_incoming_clip(
     packet: &ClipPacket,
     from_name: &str,
     from_node_id: &str,
     guard: &Arc<Mutex<LoopGuard>>,
-) -> Result<()> {
+) -> Result<bool> {
+    let settings = crate::config::load_settings();
+    if !settings.enable_clipboard {
+        return Ok(false);
+    }
     if let ClipPacket::Image { png_b64, .. } = packet {
+        if !settings.enable_clipboard_images {
+            return Ok(false);
+        }
         let png_bytes = STANDARD.decode(png_b64)?;
         let (rgba, width, height) = decode_png_to_rgba(&png_bytes)?;
         let mut clipboard = Clipboard::new()?;
+        // The watcher compares against this, so it has to wait until the hash is known.
+        let mut guard = guard.lock().unwrap_or_else(|e| e.into_inner());
         clipboard.set_image(ImageData {
             width: width as usize,
             height: height as usize,
             bytes: Cow::Owned(rgba),
         })?;
+        // The OS may store the pixels a bit differently, so hash what it gives back.
+        guard.last_image_hash = clipboard.get_image().ok().map(|img| hash_image(&img));
         info!(
             from = %from_name,
             node_id = %from_node_id,
@@ -413,13 +442,9 @@ pub fn apply_incoming_clip(
             bytes = png_bytes.len(),
             "clipboard image synced from peer"
         );
-        return Ok(());
+        return Ok(true);
     }
 
-    let settings = crate::config::load_settings();
-    if !settings.enable_clipboard {
-        return Ok(());
-    }
     let effective_target = if settings.auto_otp {
         packet.clipboard_text()
     } else {
@@ -448,7 +473,6 @@ pub fn apply_incoming_clip(
         info!(
             from = %from_name,
             node_id = %from_node_id,
-            otp = %otp,
             "Auto-OTP received — copied code to clipboard"
         );
         crate::rules::fire_rules(crate::rules::RuleTrigger::OtpReceived);
@@ -464,7 +488,7 @@ pub fn apply_incoming_clip(
             "clipboard synced from peer"
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Poll the local clipboard every 500ms (text + PNG image) and broadcast changes to online peers.
@@ -481,8 +505,13 @@ pub async fn run_clipboard_watcher(
     {
         g.record_remote(&text, Instant::now());
     }
+    if let Ok(mut cb) = Clipboard::new()
+        && let Ok(img) = cb.get_image()
+        && let Ok(mut g) = guard.lock()
+    {
+        g.last_image_hash = Some(hash_image(&img));
+    }
 
-    let mut last_img_hash: Option<u64> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     loop {
         tokio::select! {
@@ -539,15 +568,14 @@ pub async fn run_clipboard_watcher(
                     .ok()
                     .flatten();
                     if let Some(img) = img {
-                        let mut hasher = DefaultHasher::new();
-                        img.width.hash(&mut hasher);
-                        img.height.hash(&mut hasher);
-                        img.bytes.hash(&mut hasher);
-                        let h = hasher.finish();
-                        if last_img_hash == Some(h) {
+                        let hash = hash_image(&img);
+                        let known = guard
+                            .lock()
+                            .map(|mut g| g.last_image_hash.replace(hash) == Some(hash))
+                            .unwrap_or(true);
+                        if known {
                             continue;
                         }
-                        last_img_hash = Some(h);
                         if let Ok(png) = encode_rgba_to_png(&img.bytes, img.width as u32, img.height as u32) {
                             let pkt = ClipPacket::Image {
                                 png_b64: STANDARD.encode(&png),

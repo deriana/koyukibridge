@@ -11,6 +11,8 @@ pub mod photo;
 pub mod remote;
 pub mod rules;
 pub mod screen;
+pub mod store;
+pub mod volume;
 pub mod sys;
 pub mod theme;
 pub mod term;
@@ -1005,11 +1007,13 @@ async fn run_session(
                                     let src_id = from_node_id.clone();
                                     let preview = match &pkt {
                                         clip::ClipPacket::Clip { text, .. } => {
-                                            text.trim().chars().take(120).collect::<String>()
+                                            if pkt.detected_otp().is_some() {
+                                                "OTP code".to_string()
+                                            } else {
+                                                text.trim().chars().take(120).collect::<String>()
+                                            }
                                         }
-                                        clip::ClipPacket::Otp { otp, .. } => {
-                                            format!("OTP · {otp}")
-                                        }
+                                        clip::ClipPacket::Otp { .. } => "OTP code".to_string(),
                                         clip::ClipPacket::Image { .. } => "Image clipboard".to_string(),
                                     };
                                     match tokio::task::spawn_blocking(move || {
@@ -1017,8 +1021,9 @@ async fn run_session(
                                     })
                                     .await
                                     {
-                                        Ok(Ok(())) => {
-                                            if !preview.is_empty() {
+                                        // Nothing to log when the user turned the sync off.
+                                        Ok(Ok(changed)) => {
+                                            if changed && !preview.is_empty() {
                                                 timeline::record_event(
                                                     "clipboard",
                                                     "in",
@@ -1230,6 +1235,7 @@ mod tests {
             modified_ms,
             confirm: false,
             folder: None,
+            error: None,
         })
         .unwrap();
         let mut ws = sender.client.open_stream("cut-receiver", CHANNEL_FS, &meta).await.unwrap();

@@ -99,6 +99,13 @@ pub enum RemoteCommand {
     Input {
         action: InputAction,
     },
+    VolumeRequest {
+        request_id: String,
+        reply_channel: String,
+    },
+    VolumeSet {
+        level: u8,
+    },
 }
 
 fn default_peek_frames() -> u32 {
@@ -167,7 +174,7 @@ pub fn capture_screen_png() -> Result<Vec<u8>> {
              $bmp.Save('{escaped}',[System.Drawing.Imaging.ImageFormat]::Png); \
              $g.Dispose(); $bmp.Dispose()"
         );
-        let status = std::process::Command::new("powershell")
+        let status = crate::sys::powershell()
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .status()
             .context("failed to run PowerShell screenshot capture")?;
@@ -1014,6 +1021,19 @@ pub async fn handle_remote_message(
                 "sent now playing status"
             );
         }
+        RemoteCommand::VolumeRequest {
+            request_id: _,
+            reply_channel,
+        } => {
+            let status = tokio::task::spawn_blocking(crate::volume::get).await??;
+            let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
+            ws.send(WsMessage::Binary(serde_json::to_vec(&status)?.into()))
+                .await?;
+            let _ = ws.close(None).await;
+        }
+        RemoteCommand::VolumeSet { level } => {
+            tokio::task::spawn_blocking(move || crate::volume::set(level)).await??;
+        }
         RemoteCommand::Input { action } => {
             if !crate::config::load_settings().enable_remote_input {
                 return Err(anyhow!("remote input is disabled in bridge.toml"));
@@ -1087,7 +1107,7 @@ pub async fn request_screen_peek(
     })?;
     let ac = client.clone();
     let ch = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    let accept_task = crate::ipc::AbortOnDrop(tokio::spawn(async move { ac.accept_stream(&ch).await }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     client.send_message(peer, CHANNEL_REMOTE, req_bytes).await?;
 
@@ -1140,7 +1160,7 @@ pub async fn request_screenshot(client: &IpcClient, peer: &str, out_path: &Path)
 
     let accept_client = client.clone();
     let accept_channel = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { accept_client.accept_stream(&accept_channel).await });
+    let accept_task = crate::ipc::AbortOnDrop(tokio::spawn(async move { accept_client.accept_stream(&accept_channel).await }));
     // Give `accept_stream` a moment to register the unique channel on `koyukid`.
     tokio::time::sleep(Duration::from_millis(80)).await;
     client
@@ -1389,7 +1409,7 @@ pub async fn request_now_playing(client: &IpcClient, peer: &str) -> Result<NowPl
     })?;
     let ac = client.clone();
     let ch = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    let accept_task = crate::ipc::AbortOnDrop(tokio::spawn(async move { ac.accept_stream(&ch).await }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     client.send_message(peer, CHANNEL_REMOTE, req_bytes).await?;
 

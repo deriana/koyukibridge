@@ -4,7 +4,7 @@ use koyukibridge::clip::{
     clear_history_at, default_history_path, delete_history_item_at, load_history,
     pin_history_item_at,
 };
-use koyukibridge::config::{apply_setting_kv, default_config_path, load_settings, save_settings_to};
+use koyukibridge::config::{apply_setting_kv, default_config_path, load_settings, update_settings};
 use koyukibridge::fs::default_drop_dir;
 use koyukibridge::ipc::build_ipc_client;
 use koyukibridge::remote::{InputAction, MediaAction};
@@ -253,15 +253,13 @@ async fn main() -> Result<()> {
         }
         Command::Config { key, value } => {
             let path = default_config_path();
-            let mut settings = load_settings();
             match (key, value) {
                 (Some(k), Some(v)) => {
-                    apply_setting_kv(&mut settings, &k, &v)?;
-                    save_settings_to(&path, &settings)?;
+                    update_settings(&path, |settings| apply_setting_kv(settings, &k, &v))?;
                     info!("updated {} = {} in {}", k, v, path.display());
                 }
                 _ => {
-                    println!("{}", serde_json::to_string_pretty(&settings)?);
+                    println!("{}", serde_json::to_string_pretty(&load_settings())?);
                 }
             }
             Ok(())

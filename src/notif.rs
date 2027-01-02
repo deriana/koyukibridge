@@ -1,14 +1,12 @@
 //! Persistent mirrored phone notification history (`bridge-notifs.json`).
 
+use crate::store::{read_list, with_lock, write_list};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 const MAX_NOTIF_ITEMS: usize = 50;
 const ACTIVE_CALL_TTL_MS: u64 = 120_000;
-static NOTIF_IO_LOCK: Mutex<()> = Mutex::new(());
-static CALL_IO_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActiveCall {
@@ -45,35 +43,16 @@ pub fn default_notifs_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("bridge-notifs.json"))
 }
 
-fn read_all_unlocked(path: &Path) -> Vec<MirroredNotif> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<MirroredNotif>>(&b).ok())
-        .unwrap_or_default()
-}
-
-fn write_all_unlocked(path: &Path, items: &[MirroredNotif]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.part");
-    std::fs::write(&tmp, serde_json::to_vec(items)?)?;
-    if std::fs::rename(&tmp, path).is_err() {
-        std::fs::write(path, serde_json::to_vec(items)?)?;
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(())
-}
-
 pub fn record_notif_at(path: &Path, entry: MirroredNotif) {
-    let _guard = NOTIF_IO_LOCK.lock().ok();
-    let mut items = read_all_unlocked(path);
-    if !entry.key.is_empty() {
-        items.retain(|n| !(n.from_node_id == entry.from_node_id && n.key == entry.key));
-    }
-    items.insert(0, entry);
-    items.truncate(MAX_NOTIF_ITEMS);
-    let _ = write_all_unlocked(path, &items);
+    with_lock(path, || {
+        let mut items = read_list::<MirroredNotif>(path);
+        if !entry.key.is_empty() {
+            items.retain(|n| !(n.from_node_id == entry.from_node_id && n.key == entry.key));
+        }
+        items.insert(0, entry);
+        items.truncate(MAX_NOTIF_ITEMS);
+        let _ = write_list(path, &items);
+    })
 }
 
 pub fn record_notif(entry: MirroredNotif) {
@@ -81,21 +60,22 @@ pub fn record_notif(entry: MirroredNotif) {
 }
 
 pub fn remove_notif_at(path: &Path, from_node_id: &str, key: &str) -> Result<bool> {
-    let _guard = NOTIF_IO_LOCK.lock().ok();
-    let mut items = read_all_unlocked(path);
-    let before = items.len();
-    items.retain(|n| {
-        if from_node_id.is_empty() {
-            n.key != key
-        } else {
-            !(n.from_node_id == from_node_id && n.key == key)
+    with_lock(path, || {
+        let mut items = read_list::<MirroredNotif>(path);
+        let before = items.len();
+        items.retain(|n| {
+            if from_node_id.is_empty() {
+                n.key != key
+            } else {
+                !(n.from_node_id == from_node_id && n.key == key)
+            }
+        });
+        let removed = items.len() != before;
+        if removed {
+            write_list(path, &items)?;
         }
-    });
-    let removed = items.len() != before;
-    if removed {
-        write_all_unlocked(path, &items)?;
-    }
-    Ok(removed)
+        Ok(removed)
+    })
 }
 
 pub fn remove_notif(from_node_id: &str, key: &str) {
@@ -103,11 +83,12 @@ pub fn remove_notif(from_node_id: &str, key: &str) {
 }
 
 pub fn load_notifs_at(path: &Path, limit: usize) -> Vec<MirroredNotif> {
-    let _guard = NOTIF_IO_LOCK.lock().ok();
-    let mut items = read_all_unlocked(path);
-    items.sort_by_key(|n| std::cmp::Reverse(n.ts_ms));
-    items.truncate(limit.min(MAX_NOTIF_ITEMS));
-    items
+    with_lock(path, || {
+        let mut items = read_list::<MirroredNotif>(path);
+        items.sort_by_key(|n| std::cmp::Reverse(n.ts_ms));
+        items.truncate(limit.min(MAX_NOTIF_ITEMS));
+        items
+    })
 }
 
 pub fn load_notifs(limit: usize) -> Vec<MirroredNotif> {
@@ -115,10 +96,11 @@ pub fn load_notifs(limit: usize) -> Vec<MirroredNotif> {
 }
 
 pub fn clear_notifs_at(path: &Path) -> Result<usize> {
-    let _guard = NOTIF_IO_LOCK.lock().ok();
-    let before = read_all_unlocked(path).len();
-    write_all_unlocked(path, &[])?;
-    Ok(before)
+    with_lock(path, || {
+        let before = read_list::<MirroredNotif>(path).len();
+        write_list::<MirroredNotif>(path, &[])?;
+        Ok(before)
+    })
 }
 
 pub fn default_calls_path() -> PathBuf {
@@ -127,32 +109,13 @@ pub fn default_calls_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("bridge-calls.json"))
 }
 
-fn read_calls_unlocked(path: &Path) -> Vec<ActiveCall> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<ActiveCall>>(&b).ok())
-        .unwrap_or_default()
-}
-
-fn write_calls_unlocked(path: &Path, items: &[ActiveCall]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.part");
-    std::fs::write(&tmp, serde_json::to_vec(items)?)?;
-    if std::fs::rename(&tmp, path).is_err() {
-        std::fs::write(path, serde_json::to_vec(items)?)?;
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(())
-}
-
 pub fn upsert_call_at(path: &Path, call: ActiveCall) {
-    let _guard = CALL_IO_LOCK.lock().ok();
-    let mut items = read_calls_unlocked(path);
-    items.retain(|c| !(c.from_node_id == call.from_node_id && c.key == call.key));
-    items.insert(0, call);
-    let _ = write_calls_unlocked(path, &items);
+    with_lock(path, || {
+        let mut items = read_list::<ActiveCall>(path);
+        items.retain(|c| !(c.from_node_id == call.from_node_id && c.key == call.key));
+        items.insert(0, call);
+        let _ = write_list(path, &items);
+    })
 }
 
 pub fn upsert_call(call: ActiveCall) {
@@ -160,13 +123,14 @@ pub fn upsert_call(call: ActiveCall) {
 }
 
 pub fn remove_call_at(path: &Path, from_node_id: &str, key: &str) {
-    let _guard = CALL_IO_LOCK.lock().ok();
-    let mut items = read_calls_unlocked(path);
-    let before = items.len();
-    items.retain(|c| !(c.from_node_id == from_node_id && c.key == key));
-    if items.len() != before {
-        let _ = write_calls_unlocked(path, &items);
-    }
+    with_lock(path, || {
+        let mut items = read_list::<ActiveCall>(path);
+        let before = items.len();
+        items.retain(|c| !(c.from_node_id == from_node_id && c.key == key));
+        if items.len() != before {
+            let _ = write_list(path, &items);
+        }
+    })
 }
 
 pub fn remove_call(from_node_id: &str, key: &str) {
@@ -174,13 +138,14 @@ pub fn remove_call(from_node_id: &str, key: &str) {
 }
 
 pub fn clear_calls_for_peer_at(path: &Path, from_node_id: &str) {
-    let _guard = CALL_IO_LOCK.lock().ok();
-    let mut items = read_calls_unlocked(path);
-    let before = items.len();
-    items.retain(|c| c.from_node_id != from_node_id);
-    if items.len() != before {
-        let _ = write_calls_unlocked(path, &items);
-    }
+    with_lock(path, || {
+        let mut items = read_list::<ActiveCall>(path);
+        let before = items.len();
+        items.retain(|c| c.from_node_id != from_node_id);
+        if items.len() != before {
+            let _ = write_list(path, &items);
+        }
+    })
 }
 
 pub fn clear_calls_for_peer(from_node_id: &str) {
@@ -188,14 +153,15 @@ pub fn clear_calls_for_peer(from_node_id: &str) {
 }
 
 pub fn load_active_calls_at(path: &Path, now_ms: u64) -> Vec<ActiveCall> {
-    let _guard = CALL_IO_LOCK.lock().ok();
-    let mut items = read_calls_unlocked(path);
-    let before = items.len();
-    items.retain(|c| now_ms.saturating_sub(c.ts_ms) <= ACTIVE_CALL_TTL_MS);
-    if items.len() != before {
-        let _ = write_calls_unlocked(path, &items);
-    }
-    items
+    with_lock(path, || {
+        let mut items = read_list::<ActiveCall>(path);
+        let before = items.len();
+        items.retain(|c| now_ms.saturating_sub(c.ts_ms) <= ACTIVE_CALL_TTL_MS);
+        if items.len() != before {
+            let _ = write_list(path, &items);
+        }
+        items
+    })
 }
 
 pub fn load_active_calls() -> Vec<ActiveCall> {

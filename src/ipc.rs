@@ -3,7 +3,28 @@
 use anyhow::{Context, Result, anyhow};
 use koyuki_core::KoyukiPaths;
 use koyuki_ipc::{IpcClient, PeerView};
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
+use tokio::task::{JoinError, JoinHandle};
+
+/// A task that ends when its owner stops waiting for it. Without this, a request that times out
+/// leaves its reply channel open on `koyukid`.
+pub(crate) struct AbortOnDrop<T>(pub JoinHandle<T>);
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Build an `IpcClient` from `KOYUKI_IPC_ADDR`/`KOYUKI_IPC_TOKEN` env overrides,
 /// falling back to `KoyukiPaths::detect()`.

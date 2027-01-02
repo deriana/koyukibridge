@@ -35,10 +35,7 @@ pub fn default_rules_path() -> PathBuf {
 }
 
 pub fn load_rules_from(path: &Path) -> Vec<AutomationRule> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<AutomationRule>>(&b).ok())
-        .unwrap_or_default()
+    crate::store::read_list(path)
 }
 
 /// Turn one rule on or off. The name must match too, so a file edited meanwhile never toggles another rule.
@@ -49,8 +46,7 @@ pub fn set_rule_enabled_at(path: &Path, index: usize, name: &str, enabled: bool)
         .filter(|r| r.name == name)
         .ok_or_else(|| anyhow!("rule '{name}' not found, reload the rules"))?;
     rule.enabled = enabled;
-    std::fs::write(path, serde_json::to_vec_pretty(&rules)?)?;
-    Ok(())
+    crate::store::write_list(path, &rules)
 }
 
 pub fn matching_rules(rules: &[AutomationRule], trigger: RuleTrigger) -> Vec<&AutomationRule> {

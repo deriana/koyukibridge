@@ -1,23 +1,40 @@
-//! Local-network (LAN/Wi-Fi) pairing helper:
+//! Local-network (LAN/Wi-Fi) pairing helper, spoken the same way by `LanPairing.kt` on the phone:
 //! - Auto-discovers nearby Koyuki devices on UDP port `47331` (`NearbyDevice`).
-//! - Exchanges a short-lived `koyuki1:...` pairing ticket over ephemeral local TCP either via:
-//!   1. Nearby Pair Request + 6-digit human verification PIN (`Accept` / `Decline`), or
-//!   2. 6-digit short pairing code (verified via SHA-256 challenge probe + TCP redeem).
+//! - Hands over a short-lived `koyuki1:...` pairing ticket over TCP, one JSON object per line:
+//!   1. joiner: `hello` with its node id and the SHA-256 of a random nonce
+//!   2. host: its node id and its own random nonce
+//!   3. joiner: its nonce and, when the user typed the host's 6-digit code, a proof of that code
+//!   4. host: the ticket, only after its user pressed Accept
+//!
+//! Without a code, both screens show a PIN made from both node ids and both nonces. A device in
+//! the middle can't get the same PIN on both sides. The ticket works only for the joiner's node
+//! id, so that reading it on the way is worth nothing.
 //!
 //! No external server is required; tickets expire in 120 seconds and are never sent over UDP.
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::oneshot;
-use tracing::{info, warn};
+use tokio::sync::{Semaphore, oneshot};
+use tracing::{debug, info, warn};
 
 pub const LAN_PAIR_UDP_PORT: u16 = 47331;
+const PROTOCOL: u8 = 2;
+/// How long the host's user has to press Accept.
+const ACCEPT_SECS: u64 = 60;
+const MAX_PENDING: usize = 3;
+const MAX_CONNECTIONS: usize = 16;
+/// Wrong codes until the host throws its 6-digit code away.
+const MAX_CODE_TRIES: u8 = 5;
+const MAX_REQUEST_LINE: u64 = 4 * 1024;
+const MAX_TICKET_LINE: u64 = 32 * 1024;
+const UPDATE_HINT: &str = "Update the app on the other device, then try again";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NearbyDevice {
@@ -27,6 +44,9 @@ pub struct NearbyDevice {
     pub device_kind: String,
     pub addr: String,
     pub tcp_port: u16,
+    /// The device shows a 6-digit code right now.
+    #[serde(default)]
+    pub has_code: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,6 +55,7 @@ pub struct PendingPairRequest {
     pub from_node_id: String,
     pub from_name: String,
     pub from_os: String,
+    /// The PIN to compare on both screens. Empty when the joiner knew our 6-digit code.
     pub pin: String,
     pub remote_addr: String,
     pub expires_at_ms: u64,
@@ -46,13 +67,15 @@ pub struct LocalIdentity {
     pub name: String,
     pub os: String,
     pub device_kind: String,
+    /// Addresses of the local networks that this device is in.
+    pub lan_ips: Vec<Ipv4Addr>,
 }
 
 #[derive(Debug, Clone)]
 struct ActiveShortCode {
     code: String,
-    ticket: String,
     expires_at: Instant,
+    wrong_tries: u8,
 }
 
 struct PendingSlot {
@@ -86,68 +109,88 @@ enum UdpPacket {
         os: String,
         device_kind: String,
         tcp_port: u16,
-    },
-    CodeProbe {
-        code_hash: String,
-        nonce: String,
-    },
-    CodeHere {
-        node_id: String,
-        name: String,
-        tcp_port: u16,
+        #[serde(default)]
+        has_code: bool,
     },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-enum TcpRequest {
-    RedeemCode {
-        code: String,
-    },
-    PairRequest {
-        from_node_id: String,
-        from_name: String,
-        from_os: String,
-        pin: String,
-    },
+struct Hello {
+    op: String,
+    v: u8,
+    node_id: String,
+    name: String,
+    os: String,
+    /// SHA-256 of the joiner's nonce. It is fixed before the host's nonce is known, so that
+    /// nobody can search for a nonce that gives a wanted PIN.
+    commit: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct TcpReply {
+struct Reveal {
+    nonce: String,
+    /// Proof that the joiner's user typed our 6-digit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<String>,
+}
+
+/// Both answers of the host: first its node id and nonce, in the end the ticket.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HostReply {
     ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nonce: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ticket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
-/// Generate a random 6-digit numeric string (e.g. `"482915"`).
-pub fn generate_6digit_code() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seed = format!(
-        "{nanos}-{}-{:p}",
-        std::process::id(),
-        &nanos as *const u128
-    );
-    let digest = sha256_bytes(seed.as_bytes());
-    let num = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).expect("the system has no random numbers");
+    bytes
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn digits(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+fn six_digits(hash: &[u8; 32]) -> String {
+    let num = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]) % 1_000_000;
     format!("{num:06}")
 }
 
-/// Compute lowercase hex SHA-256 of `"{code}:{nonce}"` for LAN code probes.
-pub fn hash_code_probe(code: &str, nonce: &str) -> String {
-    let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-    let input = format!("{clean}:{nonce}");
-    let bytes = sha256_bytes(input.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+/// Generate a random 6-digit numeric string (e.g. `"482915"`).
+pub fn generate_6digit_code() -> String {
+    format!("{:06}", u32::from_be_bytes(random_bytes()) % 1_000_000)
+}
+
+fn commitment(nonce: &str) -> String {
+    hex(&sha256_bytes(nonce.as_bytes()))
+}
+
+/// The PIN that both screens show.
+fn pair_pin(joiner: &str, host: &str, joiner_nonce: &str, host_nonce: &str) -> String {
+    let all = format!("koyuki-pair-v2\n{joiner}\n{host}\n{joiner_nonce}\n{host_nonce}");
+    six_digits(&sha256_bytes(all.as_bytes()))
+}
+
+fn code_proof(
+    code: &str,
+    joiner: &str,
+    host: &str,
+    joiner_nonce: &str,
+    host_nonce: &str,
+) -> String {
+    let all = format!("koyuki-code-v2\n{code}\n{joiner}\n{host}\n{joiner_nonce}\n{host_nonce}");
+    hex(&sha256_bytes(all.as_bytes()))
 }
 
 fn now_ms() -> u64 {
@@ -164,20 +207,24 @@ impl LanPairService {
         let tcp_port = tcp.local_addr()?.port();
         let state = Arc::new(Mutex::new(PairState {
             identity: initial_identity,
-            short_code: None,
-            pending: HashMap::new(),
+            ..Default::default()
         }));
 
-        // Spawn TCP pairing server.
         let tcp_state = state.clone();
         tokio::spawn(async move {
+            let free = Arc::new(Semaphore::new(MAX_CONNECTIONS));
             loop {
                 match tcp.accept().await {
                     Ok((stream, remote)) => {
+                        // Over the limit the connection just closes.
+                        let Ok(permit) = free.clone().try_acquire_owned() else {
+                            continue;
+                        };
                         let st = tcp_state.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(err) = handle_tcp_conn(stream, remote, st).await {
-                                warn!("lan pair tcp conn from {remote} ended: {err:#}");
+                                debug!("lan pair connection from {remote} ended: {err:#}");
                             }
                         });
                     }
@@ -189,7 +236,7 @@ impl LanPairService {
             }
         });
 
-        // Spawn UDP discovery/code-probe responder (best-effort if port is already bound).
+        // Spawn UDP discovery responder (best-effort if port is already bound).
         match UdpSocket::bind(("0.0.0.0", LAN_PAIR_UDP_PORT)).await {
             Ok(udp) => {
                 let _ = udp.set_broadcast(true);
@@ -198,45 +245,30 @@ impl LanPairService {
                     let mut buf = [0u8; 2048];
                     loop {
                         let Ok((n, remote)) = udp.recv_from(&mut buf).await else {
+                            // Windows reports here that an earlier answer found nobody.
+                            tokio::time::sleep(Duration::from_millis(20)).await;
                             continue;
                         };
-                        let Ok(pkt) = serde_json::from_slice::<UdpPacket>(&buf[..n]) else {
+                        let Ok(UdpPacket::Discover { node_id }) =
+                            serde_json::from_slice::<UdpPacket>(&buf[..n])
+                        else {
                             continue;
                         };
-                        let reply = match pkt {
-                            UdpPacket::Discover { node_id } => {
-                                let guard = udp_state.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.identity.as_ref().and_then(|id| {
-                                    if id.node_id == node_id {
-                                        None
-                                    } else {
-                                        Some(UdpPacket::Here {
-                                            node_id: id.node_id.clone(),
-                                            name: id.name.clone(),
-                                            os: id.os.clone(),
-                                            device_kind: id.device_kind.clone(),
-                                            tcp_port,
-                                        })
-                                    }
+                        let reply = {
+                            let guard = udp_state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.identity.as_ref().and_then(|id| {
+                                (id.node_id != node_id).then(|| UdpPacket::Here {
+                                    node_id: id.node_id.clone(),
+                                    name: id.name.clone(),
+                                    os: id.os.clone(),
+                                    device_kind: id.device_kind.clone(),
+                                    tcp_port,
+                                    has_code: guard
+                                        .short_code
+                                        .as_ref()
+                                        .is_some_and(|sc| sc.expires_at > Instant::now()),
                                 })
-                            }
-                            UdpPacket::CodeProbe { code_hash, nonce } => {
-                                let guard = udp_state.lock().unwrap_or_else(|e| e.into_inner());
-                                let matched = guard.short_code.as_ref().is_some_and(|sc| {
-                                    sc.expires_at > Instant::now()
-                                        && hash_code_probe(&sc.code, &nonce) == code_hash
-                                });
-                                if matched {
-                                    guard.identity.as_ref().map(|id| UdpPacket::CodeHere {
-                                        node_id: id.node_id.clone(),
-                                        name: id.name.clone(),
-                                        tcp_port,
-                                    })
-                                } else {
-                                    None
-                                }
-                            }
-                            UdpPacket::Here { .. } | UdpPacket::CodeHere { .. } => None,
+                            })
                         };
                         if let Some(rep) = reply
                             && let Ok(raw) = serde_json::to_vec(&rep)
@@ -245,10 +277,16 @@ impl LanPairService {
                         }
                     }
                 });
-                info!(udp_port = LAN_PAIR_UDP_PORT, tcp_port = tcp_port, "LAN pairing responder listening");
+                info!(
+                    udp_port = LAN_PAIR_UDP_PORT,
+                    tcp_port = tcp_port,
+                    "LAN pairing responder listening"
+                );
             }
             Err(err) => {
-                warn!("LAN pairing UDP port {LAN_PAIR_UDP_PORT} unavailable ({err}); TCP port {tcp_port} still active");
+                warn!(
+                    "LAN pairing UDP port {LAN_PAIR_UDP_PORT} unavailable ({err}); TCP port {tcp_port} still active"
+                );
             }
         }
 
@@ -265,25 +303,33 @@ impl LanPairService {
         }
     }
 
-    pub fn register_short_code(&self, code: String, ticket: String, ttl_secs: u64) {
-        let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    pub fn register_short_code(&self, code: &str, ttl_secs: u64) {
         if let Ok(mut g) = self.state.lock() {
             g.short_code = Some(ActiveShortCode {
-                code: clean,
-                ticket,
+                code: digits(code),
                 expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+                wrong_tries: 0,
             });
         }
     }
 
     pub fn list_pending_requests(&self) -> Vec<PendingPairRequest> {
         let now = now_ms();
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.pending.retain(|_, slot| slot.view.expires_at_ms > now && slot.tx.is_some());
-        let mut list: Vec<PendingPairRequest> =
-            g.pending.values().map(|s| s.view.clone()).collect();
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list: Vec<PendingPairRequest> = g
+            .pending
+            .values()
+            .filter(|slot| slot.view.expires_at_ms > now)
+            .map(|slot| slot.view.clone())
+            .collect();
         list.sort_by_key(|r| r.expires_at_ms);
         list
+    }
+
+    /// The device that a pending request comes from, for a ticket that only it can use.
+    pub fn pending_node_id(&self, id: &str) -> Option<String> {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending.get(id).map(|slot| slot.view.from_node_id.clone())
     }
 
     pub fn respond_pending(&self, id: &str, result: std::result::Result<String, String>) -> bool {
@@ -297,269 +343,365 @@ impl LanPairService {
     }
 }
 
+/// Read one line of at most `limit` bytes.
+async fn read_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    limit: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    tokio::time::timeout(timeout, reader.take(limit).read_until(b'\n', &mut line))
+        .await
+        .context("timed out waiting for the other device")??;
+    if line.pop() != Some(b'\n') {
+        return Err(anyhow!("the other device closed the connection"));
+    }
+    Ok(line)
+}
+
+async fn write_line(out: &mut OwnedWriteHalf, value: &impl Serialize) -> Result<()> {
+    let mut raw = serde_json::to_vec(value)?;
+    raw.push(b'\n');
+    out.write_all(&raw).await?;
+    Ok(())
+}
+
 async fn handle_tcp_conn(
     stream: TcpStream,
     remote: SocketAddr,
     state: Arc<Mutex<PairState>>,
 ) -> Result<()> {
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, mut out) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
-        .await
-        .context("timed out reading LAN pair request")??;
-    if n == 0 {
-        return Ok(());
-    }
-    let req: TcpRequest = serde_json::from_str(line.trim())?;
-    let reply = match req {
-        TcpRequest::RedeemCode { code } => {
-            let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-            let found = {
-                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-                let valid = g.short_code.as_ref().is_some_and(|sc| {
-                    sc.expires_at > Instant::now() && !clean.is_empty() && sc.code == clean
-                });
-                if valid {
-                    g.short_code.take().map(|sc| sc.ticket)
-                } else {
-                    None
-                }
-            };
-            match found {
-                Some(ticket) => TcpReply {
-                    ok: true,
-                    ticket: Some(ticket),
-                    error: None,
-                },
-                None => TcpReply {
-                    ok: false,
-                    ticket: None,
-                    error: Some("Invalid or expired 6-digit code".into()),
-                },
-            }
-        }
-        TcpRequest::PairRequest {
-            from_node_id,
-            from_name,
-            from_os,
-            pin,
-        } => {
-            let id = format!("pr-{}-{}", now_ms(), remote.port());
-            let (tx, rx) = oneshot::channel();
-            let clean_name: String = from_name.trim().chars().take(64).collect();
-            let clean_pin: String = pin.chars().filter(|c| c.is_ascii_digit()).take(6).collect();
-            let view = PendingPairRequest {
-                id: id.clone(),
-                from_node_id,
-                from_name: if clean_name.is_empty() {
-                    remote.ip().to_string()
-                } else {
-                    clean_name.clone()
-                },
-                from_os,
-                pin: clean_pin.clone(),
-                remote_addr: remote.ip().to_string(),
-                expires_at_ms: now_ms() + 60_000,
-            };
-            {
-                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-                g.pending.insert(
-                    id.clone(),
-                    PendingSlot {
-                        view: view.clone(),
-                        tx: Some(tx),
-                    },
-                );
-            }
-            crate::app::notify_local(
-                &format!("Pair request · {}", view.from_name),
-                &format!("Open Koyuki Bridge and confirm PIN {}", format_pin(&clean_pin)),
-            );
-            let outcome = tokio::time::timeout(Duration::from_secs(60), rx).await;
-            if let Ok(mut g) = state.lock() {
-                g.pending.remove(&id);
-            }
-            match outcome {
-                Ok(Ok(Ok(ticket))) => TcpReply {
-                    ok: true,
-                    ticket: Some(ticket),
-                    error: None,
-                },
-                Ok(Ok(Err(msg))) => TcpReply {
-                    ok: false,
-                    ticket: None,
-                    error: Some(msg),
-                },
-                _ => TcpReply {
-                    ok: false,
-                    ticket: None,
-                    error: Some("Pair request timed out or was declined".into()),
-                },
-            }
-        }
+    let reply = match host_pairing(&mut reader, &mut out, remote, &state).await {
+        Ok(ticket) => HostReply {
+            ok: true,
+            ticket: Some(ticket),
+            ..Default::default()
+        },
+        Err(err) => HostReply {
+            error: Some(format!("{err:#}")),
+            ..Default::default()
+        },
     };
-    let mut raw = serde_json::to_vec(&reply)?;
-    raw.push(b'\n');
-    write_half.write_all(&raw).await?;
-    let _ = write_half.shutdown().await;
+    write_line(&mut out, &reply).await?;
+    let _ = out.shutdown().await;
     Ok(())
 }
 
-fn format_pin(pin: &str) -> String {
-    if pin.len() == 6 {
-        format!("{} {}", &pin[..3], &pin[3..])
-    } else {
-        pin.to_string()
+/// The host's side. An error goes to the joiner as its reason.
+async fn host_pairing(
+    reader: &mut BufReader<OwnedReadHalf>,
+    out: &mut OwnedWriteHalf,
+    remote: SocketAddr,
+    state: &Arc<Mutex<PairState>>,
+) -> Result<String> {
+    let step = Duration::from_secs(10);
+    let raw = read_line(reader, MAX_REQUEST_LINE, step).await?;
+    let hello: Hello = serde_json::from_slice(&raw)
+        .ok()
+        .filter(|h: &Hello| h.op == "hello" && h.v == PROTOCOL)
+        .ok_or_else(|| anyhow!("Update the app on both devices, then try again"))?;
+    let host_id = {
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+        let me = g.identity.as_ref().map(|id| id.node_id.clone());
+        me.ok_or_else(|| anyhow!("This device is not ready yet, try again"))?
+    };
+    let is_node_id = hello.node_id.len() == 64
+        && hello.node_id.bytes().all(|b| b.is_ascii_hexdigit())
+        && hello.node_id != host_id;
+    if !is_node_id {
+        return Err(anyhow!("Invalid pairing request"));
     }
+
+    let host_nonce = hex(&random_bytes::<16>());
+    let first = HostReply {
+        ok: true,
+        node_id: Some(host_id.clone()),
+        nonce: Some(host_nonce.clone()),
+        ..Default::default()
+    };
+    write_line(out, &first).await?;
+
+    let raw = read_line(reader, MAX_REQUEST_LINE, step).await?;
+    let reveal: Reveal = serde_json::from_slice(&raw).context("Invalid pairing request")?;
+    if commitment(&reveal.nonce) != hello.commit {
+        return Err(anyhow!("Invalid pairing request"));
+    }
+    let pin = match &reveal.proof {
+        Some(proof) => {
+            check_code(state, proof, &hello.node_id, &host_id, &reveal.nonce, &host_nonce)?;
+            String::new()
+        }
+        None => pair_pin(&hello.node_id, &host_id, &reveal.nonce, &host_nonce),
+    };
+
+    let id = format!("pr-{}", hex(&random_bytes::<8>()));
+    let remote_ip = remote.ip().to_string();
+    let name: String = hello
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let view = PendingPairRequest {
+        id: id.clone(),
+        from_node_id: hello.node_id,
+        from_name: if name.is_empty() {
+            remote_ip.clone()
+        } else {
+            name
+        },
+        from_os: hello.os.chars().take(16).collect(),
+        pin: pin.clone(),
+        remote_addr: remote_ip.clone(),
+        expires_at_ms: now_ms() + ACCEPT_SECS * 1000,
+    };
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+        // A device that asks again replaces its own request.
+        g.pending
+            .retain(|_, slot| slot.view.remote_addr != remote_ip);
+        if g.pending.len() >= MAX_PENDING {
+            return Err(anyhow!("Too many pair requests, try again in a minute"));
+        }
+        let slot = PendingSlot {
+            view: view.clone(),
+            tx: Some(tx),
+        };
+        g.pending.insert(id.clone(), slot);
+    }
+    let hint = if pin.is_empty() {
+        "It knows your 6-digit code. Open the app to accept it.".to_string()
+    } else {
+        format!(
+            "Open the app and compare the code {} {}",
+            &pin[..3],
+            &pin[3..]
+        )
+    };
+    crate::app::notify_local(&format!("Pair request \u{b7} {}", view.from_name), &hint);
+
+    let mut rest = Vec::new();
+    let mut from_joiner = reader.take(1);
+    let outcome = tokio::select! {
+        answer = tokio::time::timeout(Duration::from_secs(ACCEPT_SECS), rx) => match answer {
+            Ok(Ok(Ok(ticket))) => Ok(ticket),
+            Ok(Ok(Err(reason))) => Err(anyhow!("{reason}")),
+            _ => Err(anyhow!("The other device did not accept in time")),
+        },
+        // The joiner sends nothing more, so this ends only when it is gone.
+        _ = from_joiner.read_to_end(&mut rest) => Err(anyhow!("cancelled")),
+    };
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    g.pending.remove(&id);
+    outcome
+}
+
+/// A right code works once. Too many wrong ones throw it away.
+fn check_code(
+    state: &Arc<Mutex<PairState>>,
+    proof: &str,
+    joiner: &str,
+    host: &str,
+    joiner_nonce: &str,
+    host_nonce: &str,
+) -> Result<()> {
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    let active = g
+        .short_code
+        .as_mut()
+        .filter(|sc| sc.expires_at > Instant::now())
+        .ok_or_else(|| anyhow!("That code has expired. Make a new one on the other device."))?;
+    if code_proof(&active.code, joiner, host, joiner_nonce, host_nonce) == proof {
+        g.short_code = None;
+        return Ok(());
+    }
+    active.wrong_tries += 1;
+    if active.wrong_tries >= MAX_CODE_TRIES {
+        g.short_code = None;
+        return Err(anyhow!(
+            "Too many wrong codes. Make a new one on the other device."
+        ));
+    }
+    Err(anyhow!("Wrong code"))
 }
 
 /// Broadcast a LAN discovery ping and collect nearby Koyuki devices within `timeout_ms`.
-pub async fn discover_nearby(self_node_id: &str, timeout_ms: u64) -> Result<Vec<NearbyDevice>> {
-    let sock = UdpSocket::bind("0.0.0.0:0").await?;
-    sock.set_broadcast(true)?;
-    let ping = serde_json::to_vec(&UdpPacket::Discover {
-        node_id: self_node_id.to_string(),
-    })?;
-    let _ = sock.send_to(&ping, ("255.255.255.255", LAN_PAIR_UDP_PORT)).await;
-
+pub async fn discover_nearby(me: &LocalIdentity, timeout_ms: u64) -> Result<Vec<NearbyDevice>> {
+    let wait = Duration::from_millis(timeout_ms.clamp(300, 3000));
+    // A broadcast leaves through one network only, so send one from each network's address.
+    let mut from = vec![Ipv4Addr::UNSPECIFIED];
+    from.extend(me.lan_ips.iter().copied());
+    let scans = from.into_iter().map(|ip| discover_from(ip, me, wait));
     let mut found: HashMap<String, NearbyDevice> = HashMap::new();
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(300, 3000));
-    let mut buf = [0u8; 2048];
-    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-        match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, remote))) => {
-                if let Ok(UdpPacket::Here {
-                    node_id,
-                    name,
-                    os,
-                    device_kind,
-                    tcp_port,
-                }) = serde_json::from_slice::<UdpPacket>(&buf[..n])
-                {
-                    if node_id == self_node_id || node_id.is_empty() {
-                        continue;
-                    }
-                    found.insert(
-                        node_id.clone(),
-                        NearbyDevice {
-                            node_id,
-                            name,
-                            os,
-                            device_kind,
-                            addr: remote.ip().to_string(),
-                            tcp_port,
-                        },
-                    );
-                }
-            }
-            _ => break,
-        }
+    for device in futures_util::future::join_all(scans)
+        .await
+        .into_iter()
+        .filter_map(Result::ok)
+        .flatten()
+    {
+        found.entry(device.node_id.clone()).or_insert(device);
     }
     let mut list: Vec<NearbyDevice> = found.into_values().collect();
     list.sort_by_key(|a| a.name.to_lowercase());
     Ok(list)
 }
 
-/// Find a LAN device hosting `code` (6 digits) and redeem its `koyuki1:...` pairing ticket.
-pub async fn redeem_short_code(code: &str) -> Result<(String, String)> {
-    let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-    if clean.len() != 6 {
-        return Err(anyhow!("Enter the 6-digit code shown on the other device"));
-    }
-    let nonce = format!("{}-{}", now_ms(), std::process::id());
-    let probe = serde_json::to_vec(&UdpPacket::CodeProbe {
-        code_hash: hash_code_probe(&clean, &nonce),
-        nonce,
-    })?;
-    let sock = UdpSocket::bind("0.0.0.0:0").await?;
+async fn discover_from(
+    ip: Ipv4Addr,
+    me: &LocalIdentity,
+    wait: Duration,
+) -> Result<Vec<NearbyDevice>> {
+    let sock = UdpSocket::bind((ip, 0)).await?;
     sock.set_broadcast(true)?;
-    for _ in 0..2 {
-        let _ = sock.send_to(&probe, ("255.255.255.255", LAN_PAIR_UDP_PORT)).await;
-    }
+    let ping = serde_json::to_vec(&UdpPacket::Discover {
+        node_id: me.node_id.clone(),
+    })?;
+    sock.send_to(&ping, ("255.255.255.255", LAN_PAIR_UDP_PORT))
+        .await?;
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut found = Vec::new();
+    let deadline = Instant::now() + wait;
     let mut buf = [0u8; 2048];
-    let mut target: Option<(IpAddr, u16, String)> = None;
-    while Instant::now() < deadline {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, remote))) => {
-                if let Ok(UdpPacket::CodeHere {
-                    name, tcp_port, ..
-                }) = serde_json::from_slice::<UdpPacket>(&buf[..n])
-                {
-                    target = Some((remote.ip(), tcp_port, name));
-                    break;
-                }
-            }
-            _ => break,
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(Ok((n, remote))) = tokio::time::timeout(rem, sock.recv_from(&mut buf)).await else {
+            break;
+        };
+        if let Ok(UdpPacket::Here {
+            node_id,
+            name,
+            os,
+            device_kind,
+            tcp_port,
+            has_code,
+        }) = serde_json::from_slice::<UdpPacket>(&buf[..n])
+            && node_id != me.node_id
+            && !node_id.is_empty()
+        {
+            found.push(NearbyDevice {
+                node_id,
+                name,
+                os,
+                device_kind,
+                addr: remote.ip().to_string(),
+                tcp_port,
+                has_code,
+            });
         }
     }
-    let (ip, port, peer_name) = target.ok_or_else(|| {
-        anyhow!("No device on this Wi-Fi/LAN matched that 6-digit code. Make sure both devices are on the same network.")
-    })?;
-
-    let ticket = tcp_exchange(
-        SocketAddr::new(ip, port),
-        &TcpRequest::RedeemCode { code: clean },
-        Duration::from_secs(10),
-    )
-    .await?;
-    Ok((peer_name, ticket))
+    Ok(found)
 }
 
-/// Send a Nearby Pair Request with `pin` to `addr:tcp_port` and wait for the user to Accept.
-pub async fn request_nearby_pair(
-    addr: &str,
-    tcp_port: u16,
-    self_id: &LocalIdentity,
-    pin: &str,
-) -> Result<String> {
-    let ip: IpAddr = addr.parse().context("invalid nearby device IP")?;
-    tcp_exchange(
-        SocketAddr::new(ip, tcp_port),
-        &TcpRequest::PairRequest {
-            from_node_id: self_id.node_id.clone(),
-            from_name: self_id.name.clone(),
-            from_os: self_id.os.clone(),
-            pin: pin.to_string(),
-        },
-        Duration::from_secs(65),
-    )
-    .await
+/// A pair request that waits for the other device's user.
+pub struct PairAttempt {
+    /// The only device whose ticket may be used.
+    pub host_node_id: String,
+    /// The PIN that the other device must show too.
+    pub pin: String,
+    reader: BufReader<OwnedReadHalf>,
+    _out: OwnedWriteHalf,
 }
 
-async fn tcp_exchange(addr: SocketAddr, req: &TcpRequest, timeout: Duration) -> Result<String> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
-        .await
-        .context("could not connect to nearby device")??;
-    let mut raw = serde_json::to_vec(req)?;
-    raw.push(b'\n');
-    stream.write_all(&raw).await?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let n = tokio::time::timeout(timeout, reader.read_line(&mut line))
-        .await
-        .context("timed out waiting for pairing response")??;
-    if n == 0 {
-        return Err(anyhow!("pairing connection closed before receiving ticket"));
+impl PairAttempt {
+    /// Ask the device at `addr:tcp_port` to pair. `code` is the 6-digit code that it shows, if any.
+    pub async fn start(
+        device: &NearbyDevice,
+        me: &LocalIdentity,
+        code: Option<&str>,
+    ) -> Result<Self> {
+        let ip: IpAddr = device.addr.parse().context("invalid nearby device IP")?;
+        let connect = TcpStream::connect(SocketAddr::new(ip, device.tcp_port));
+        let stream = tokio::time::timeout(Duration::from_secs(5), connect)
+            .await
+            .context("could not connect to nearby device")??;
+        let (read_half, mut out) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        let nonce = hex(&random_bytes::<16>());
+        let hello = Hello {
+            op: "hello".into(),
+            v: PROTOCOL,
+            node_id: me.node_id.clone(),
+            name: me.name.clone(),
+            os: me.os.clone(),
+            commit: commitment(&nonce),
+        };
+        write_line(&mut out, &hello).await?;
+        // An app from before this protocol just closes the connection.
+        let first = read_reply(&mut reader, MAX_REQUEST_LINE, Duration::from_secs(10))
+            .await
+            .context(UPDATE_HINT)?;
+        let (host, host_nonce) = first
+            .node_id
+            .zip(first.nonce)
+            .ok_or_else(|| anyhow!("{UPDATE_HINT}"))?;
+        if host != device.node_id {
+            return Err(anyhow!("Another device answered. Scan again."));
+        }
+        let proof =
+            code.map(|c| code_proof(&digits(c), &me.node_id, &host, &nonce, &host_nonce));
+        let pin = pair_pin(&me.node_id, &host, &nonce, &host_nonce);
+        write_line(&mut out, &Reveal { nonce, proof }).await?;
+        Ok(Self {
+            host_node_id: host,
+            pin,
+            reader,
+            _out: out,
+        })
     }
-    let reply: TcpReply = serde_json::from_str(line.trim())?;
-    if reply.ok {
-        reply
+
+    /// Wait until the other device's user accepts.
+    pub async fn ticket(mut self) -> Result<String> {
+        let wait = Duration::from_secs(ACCEPT_SECS + 10);
+        read_reply(&mut self.reader, MAX_TICKET_LINE, wait)
+            .await?
             .ticket
             .filter(|t| !t.trim().is_empty())
             .ok_or_else(|| anyhow!("empty ticket received"))
-    } else {
-        Err(anyhow!(
-            "{}",
-            reply.error.unwrap_or_else(|| "Pairing declined".into())
-        ))
     }
 }
 
-/// Minimal pure-Rust SHA-256 (FIPS 180-4) so LAN code probing needs no extra crate dependency.
+async fn read_reply(
+    reader: &mut BufReader<OwnedReadHalf>,
+    limit: u64,
+    timeout: Duration,
+) -> Result<HostReply> {
+    let raw = read_line(reader, limit, timeout).await?;
+    let reply: HostReply = serde_json::from_slice(&raw)?;
+    if reply.ok {
+        return Ok(reply);
+    }
+    let reason = reply.error.unwrap_or_else(|| "Pairing declined".into());
+    Err(anyhow!("{reason}"))
+}
+
+/// Find the device that shows `code` and get its ticket. Returns its node id with it.
+pub async fn redeem_short_code(code: &str, me: &LocalIdentity) -> Result<(String, String)> {
+    let clean = digits(code);
+    if clean.len() != 6 {
+        return Err(anyhow!("Enter the 6-digit code shown on the other device"));
+    }
+    let hosts = discover_nearby(me, 1500).await?;
+    let mut last = anyhow!(
+        "No device on this Wi-Fi shows a code right now. Make sure both devices are on the same network."
+    );
+    for device in hosts.iter().filter(|d| d.has_code) {
+        let attempt = async {
+            let attempt = PairAttempt::start(device, me, Some(&clean)).await?;
+            let host = attempt.host_node_id.clone();
+            Ok::<_, anyhow::Error>((host, attempt.ticket().await?))
+        };
+        match attempt.await {
+            Ok(done) => return Ok(done),
+            Err(err) => last = err.context(device.name.clone()),
+        }
+    }
+    Err(last)
+}
+/// Minimal pure-Rust SHA-256 (FIPS 180-4) so LAN pairing needs no extra crate dependency.
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -646,68 +788,131 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
 
-    #[test]
-    fn sha256_matches_standard_vector() {
-        let h = hash_code_probe("123456", "abc");
-        // Verify deterministic 64-char hex output & whitespace stripping.
-        assert_eq!(h.len(), 64);
-        assert_eq!(h, hash_code_probe("123 456", "abc"));
-        assert_ne!(h, hash_code_probe("123457", "abc"));
+    const HOST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const JOINER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn identity(node_id: &str, name: &str) -> LocalIdentity {
+        LocalIdentity {
+            node_id: node_id.into(),
+            name: name.into(),
+            os: "linux".into(),
+            device_kind: "laptop".into(),
+            lan_ips: vec![],
+        }
     }
 
-    #[tokio::test]
-    async fn tcp_short_code_and_nearby_pair_roundtrip() {
-        let svc = LanPairService::start(Some(LocalIdentity {
-            node_id: "node-a".into(),
+    async fn host() -> (LanPairService, NearbyDevice) {
+        let svc = LanPairService::start(Some(identity(HOST, "pc-a")))
+            .await
+            .unwrap();
+        let device = NearbyDevice {
+            node_id: HOST.into(),
             name: "pc-a".into(),
             os: "windows".into(),
             device_kind: "desktop".into(),
-        }))
-        .await
-        .unwrap();
+            addr: "127.0.0.1".into(),
+            tcp_port: svc.tcp_port(),
+            has_code: true,
+        };
+        (svc, device)
+    }
 
-        svc.register_short_code("654321".into(), "koyuki1:test-ticket".into(), 60);
-        let addr = SocketAddr::from(([127, 0, 0, 1], svc.tcp_port()));
-        let got = tcp_exchange(
-            addr,
-            &TcpRequest::RedeemCode {
-                code: "654321".into(),
-            },
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        assert_eq!(got, "koyuki1:test-ticket");
-
-        // Nearby pair request approved asynchronously
-        let svc2 = svc.clone();
-        let req_task = tokio::spawn(async move {
-            request_nearby_pair(
-                "127.0.0.1",
-                svc2.tcp_port(),
-                &LocalIdentity {
-                    node_id: "node-b".into(),
-                    name: "laptop-b".into(),
-                    os: "linux".into(),
-                    device_kind: "laptop".into(),
-                },
-                "482915",
-            )
-            .await
-        });
-
-        let mut req_id = None;
-        for _ in 0..20 {
-            let list = svc.list_pending_requests();
-            if let Some(first) = list.first() {
-                assert_eq!(first.pin, "482915");
-                req_id = Some(first.id.clone());
-                break;
+    async fn wait_pending(svc: &LanPairService) -> PendingPairRequest {
+        for _ in 0..80 {
+            if let Some(first) = svc.list_pending_requests().into_iter().next() {
+                return first;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let id = req_id.expect("pending pair request registered");
-        assert!(svc.respond_pending(&id, Ok("koyuki1:approved".into())));
-        assert_eq!(req_task.await.unwrap().unwrap(), "koyuki1:approved");
+        panic!("no pending request");
+    }
+
+    /// `LanPairing.kt` must give the same results for these.
+    #[test]
+    fn hashes_match_the_phone() {
+        assert_eq!(
+            commitment("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let pin = pair_pin("j", "h", "1", "2");
+        assert_eq!(pin.len(), 6);
+        assert_ne!(pin, pair_pin("j", "x", "1", "2"));
+        assert_ne!(pin, pair_pin("x", "h", "1", "2"));
+    }
+
+    #[tokio::test]
+    async fn nearby_pairing_shows_the_same_pin_and_needs_accept() {
+        let (svc, device) = host().await;
+        let me = identity(JOINER, "laptop-b");
+
+        let attempt = PairAttempt::start(&device, &me, None).await.unwrap();
+        let pending = wait_pending(&svc).await;
+        assert_eq!(attempt.pin, pending.pin);
+        assert_eq!(attempt.host_node_id, HOST);
+        assert_eq!(svc.pending_node_id(&pending.id).as_deref(), Some(JOINER));
+        assert!(svc.respond_pending(&pending.id, Ok("koyuki1:approved".into())));
+        assert_eq!(attempt.ticket().await.unwrap(), "koyuki1:approved");
+
+        let declined = PairAttempt::start(&device, &me, None).await.unwrap();
+        let pending = wait_pending(&svc).await;
+        assert!(svc.respond_pending(&pending.id, Err("Declined by user".into())));
+        let err = declined.ticket().await.unwrap_err();
+        assert_eq!(err.to_string(), "Declined by user");
+
+        // A joiner that gives up takes its request away.
+        let gone = PairAttempt::start(&device, &me, None).await.unwrap();
+        wait_pending(&svc).await;
+        drop(gone);
+        for _ in 0..80 {
+            if svc.list_pending_requests().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the request stayed after its joiner left");
+    }
+
+    #[tokio::test]
+    async fn short_code_needs_accept_and_dies_after_wrong_tries() {
+        let (svc, device) = host().await;
+        let me = identity(JOINER, "laptop-b");
+
+        svc.register_short_code("654 321", 60);
+        let wrong = PairAttempt::start(&device, &me, Some("111111")).await.unwrap();
+        assert_eq!(wrong.ticket().await.unwrap_err().to_string(), "Wrong code");
+        let right = PairAttempt::start(&device, &me, Some("654321")).await.unwrap();
+        let pending = wait_pending(&svc).await;
+        assert!(pending.pin.is_empty());
+        assert!(svc.respond_pending(&pending.id, Ok("koyuki1:code".into())));
+        assert_eq!(right.ticket().await.unwrap(), "koyuki1:code");
+
+        svc.register_short_code("654321", 60);
+        for _ in 0..MAX_CODE_TRIES {
+            let wrong = PairAttempt::start(&device, &me, Some("000000")).await.unwrap();
+            assert!(wrong.ticket().await.is_err());
+        }
+        let late = PairAttempt::start(&device, &me, Some("654321")).await.unwrap();
+        assert!(late.ticket().await.is_err(), "the code must be gone");
+    }
+
+    #[tokio::test]
+    async fn old_and_oversized_requests_are_refused() {
+        let (svc, _) = host().await;
+        for request in [
+            b"{\"op\":\"redeem_code\",\"code\":\"654321\"}\n".to_vec(),
+            vec![b'x'; 8 * 1024],
+        ] {
+            let addr = SocketAddr::from(([127, 0, 0, 1], svc.tcp_port()));
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            let mut answer = Vec::new();
+            let read = stream.read_to_end(&mut answer);
+            // Closing with unread bytes may reset the connection instead.
+            let _ = tokio::time::timeout(Duration::from_secs(3), read)
+                .await
+                .expect("the host must end the connection");
+            assert!(!String::from_utf8_lossy(&answer).contains("koyuki1:"));
+        }
+        assert!(svc.list_pending_requests().is_empty());
     }
 }

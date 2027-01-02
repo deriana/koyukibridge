@@ -68,17 +68,33 @@ pub fn load_settings_from(path: &Path) -> BridgeSettings {
         .unwrap_or_default()
 }
 
+/// Change `bridge.toml`. A file that can't be read stays as it is, so one typo never costs the
+/// user all the other settings.
+pub fn update_settings(
+    path: &Path,
+    change: impl FnOnce(&mut BridgeSettings) -> Result<()>,
+) -> Result<BridgeSettings> {
+    crate::store::with_lock(path, || {
+        let mut settings = if path.exists() {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            toml::from_str(&text)
+                .with_context(|| format!("fix or delete {} first", path.display()))?
+        } else {
+            BridgeSettings::default()
+        };
+        change(&mut settings)?;
+        save_settings_to(path, &settings)?;
+        Ok(settings)
+    })
+}
+
 pub fn load_settings() -> BridgeSettings {
     load_settings_from(&default_config_path())
 }
 
 pub fn save_settings_to(path: &Path, settings: &BridgeSettings) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let body = toml::to_string_pretty(settings)?;
-    std::fs::write(path, body)
-        .with_context(|| format!("failed to write bridge config {}", path.display()))
+    crate::store::write_atomic(path, toml::to_string_pretty(settings)?.as_bytes())
 }
 
 /// Persist learned WoL MAC addresses for `node_id` in `bridge.toml` when changed.
@@ -97,12 +113,16 @@ pub fn record_peer_wol_macs(node_id: &str, macs: &[String]) {
         return;
     }
     let path = default_config_path();
-    let mut settings = load_settings_from(&path);
-    if settings.peer_wol_macs.get(node_id) == Some(&clean) {
+    if load_settings_from(&path).peer_wol_macs.get(node_id) == Some(&clean) {
         return;
     }
-    settings.peer_wol_macs.insert(node_id.to_string(), clean);
-    let _ = save_settings_to(&path, &settings);
+    let saved = update_settings(&path, |settings| {
+        settings.peer_wol_macs.insert(node_id.to_string(), clean);
+        Ok(())
+    });
+    if let Err(err) = saved {
+        tracing::warn!("Wake-on-LAN address not saved: {err:#}");
+    }
 }
 
 pub fn apply_setting_kv(settings: &mut BridgeSettings, key: &str, value: &str) -> Result<()> {

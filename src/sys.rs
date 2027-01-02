@@ -81,6 +81,16 @@ pub struct BridgeCaps {
     pub wol_targets: Vec<WolTarget>,
 }
 
+/// PowerShell without the console window that flashes up when a desktop app starts it.
+#[cfg(target_os = "windows")]
+pub(crate) fn powershell() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 /// Detect local active physical network adapter MAC addresses for Wake-on-LAN.
 pub fn detect_wol_targets() -> Vec<WolTarget> {
     if cfg!(test) {
@@ -95,7 +105,7 @@ pub fn detect_wol_targets() -> Vec<WolTarget> {
                 let script = "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | \
                     Where-Object { $_.MacAddress -and $_.MacAddress -ne '00-00-00-00-00-00' } | \
                     ForEach-Object { $_.MacAddress }";
-                if let Ok(res) = std::process::Command::new("powershell")
+                if let Ok(res) = powershell()
                     .args(["-NoProfile", "-NonInteractive", "-Command", script])
                     .output()
                     && res.status.success()
@@ -163,7 +173,7 @@ pub fn detect_device_kind() -> String {
             }
             #[cfg(target_os = "windows")]
             {
-                let out = std::process::Command::new("powershell")
+                let out = powershell()
                     .args([
                         "-NoProfile",
                         "-NonInteractive",
@@ -199,6 +209,7 @@ pub fn local_caps() -> BridgeCaps {
         "remote_shot",
         "remote_peek_delta",
         "remote_media",
+        "volume",
         "now_playing",
         "remote_input",
         "wallpaper",
@@ -554,7 +565,7 @@ pub fn collect_stats() -> Result<SysStats> {
               disk_total_gb=[math]::Round($d.Size/1GB); \
               disk_free_gb=[math]::Round($d.FreeSpace/1GB); \
               battery=$bat} | ConvertTo-Json -Compress";
-        let out = std::process::Command::new("powershell")
+        let out = powershell()
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .output()
             .context("failed to collect Windows system stats")?;
@@ -755,7 +766,10 @@ pub async fn handle_sys_message(
             );
             if matches!(
                 action,
-                PowerAction::Sleep | PowerAction::Reboot | PowerAction::Shutdown
+                PowerAction::Sleep
+                    | PowerAction::Hibernate
+                    | PowerAction::Reboot
+                    | PowerAction::Shutdown
             ) {
                 // The connection goes down with the device, so let the answer out first.
                 tokio::spawn(async move {
@@ -774,7 +788,7 @@ pub async fn handle_sys_message(
             request_id,
             reply_channel,
         } => {
-            let body = serde_json::to_vec(&local_caps())?;
+            let body = serde_json::to_vec(&tokio::task::spawn_blocking(local_caps).await?)?;
             let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
             ws.send(WsMessage::Binary(body.into())).await?;
             let _ = ws.close(None).await;
@@ -808,7 +822,7 @@ pub async fn request_wallpaper(client: &IpcClient, peer: &str, max_dim: u32) -> 
     })?;
     let ac = client.clone();
     let ch = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    let accept_task = crate::ipc::AbortOnDrop(tokio::spawn(async move { ac.accept_stream(&ch).await }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     client.send_message(peer, CHANNEL_SYS, req).await?;
 
@@ -836,7 +850,7 @@ pub async fn request_caps(client: &IpcClient, peer: &str) -> Result<BridgeCaps> 
     })?;
     let ac = client.clone();
     let ch = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    let accept_task = crate::ipc::AbortOnDrop(tokio::spawn(async move { ac.accept_stream(&ch).await }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     client.send_message(peer, CHANNEL_SYS, req).await?;
 
@@ -865,7 +879,7 @@ pub async fn request_sys_stats(client: &IpcClient, peer: &str) -> Result<SysStat
 
     let accept_client = client.clone();
     let accept_channel = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { accept_client.accept_stream(&accept_channel).await });
+    let accept_task = crate::ipc::AbortOnDrop(tokio::spawn(async move { accept_client.accept_stream(&accept_channel).await }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     client.send_message(peer, CHANNEL_SYS, req_bytes).await?;
 

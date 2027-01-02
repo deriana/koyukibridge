@@ -85,6 +85,17 @@ pub struct DropMeta {
     /// Optional relative subfolder inside `KoyukiDrop` when sending a folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// Why a requested file will not come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The answer to a `list`: what is in the folder, or why it can't be shown.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Listing {
+    Entries(Vec<FsEntry>),
+    Failed { error: String },
 }
 
 /// Sanitize a relative subfolder path so it stays strictly inside `drop_dir`.
@@ -440,6 +451,7 @@ pub(crate) async fn send_file_in_folder(
             .unwrap_or(0),
         confirm: true,
         folder,
+        error: None,
     })?;
 
     let (mut ws, raw) = open_accepted(client, peer, channel, &meta).await?;
@@ -610,6 +622,40 @@ fn user_home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+async fn list_dir(home: &Path, path: Option<&str>) -> Result<Vec<FsEntry>> {
+    let dir = resolve_under_home(home, path)?;
+    let mut entries = Vec::new();
+    let mut rd = fs::read_dir(&dir).await?;
+    while let Some(item) = rd.next_entry().await? {
+        // One entry that can't be read, such as a broken link, must not hide the others.
+        let Ok(meta) = item.metadata().await else { continue };
+        let modified_unix = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        entries.push(FsEntry {
+            name: item.file_name().to_string_lossy().to_string(),
+            is_dir: meta.is_dir(),
+            size: meta.len(),
+            modified_unix,
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(entries)
+}
+
+async fn open_for_pull(home: &Path, path: &str) -> Result<(PathBuf, File, u64)> {
+    let target = resolve_under_home(home, Some(path))?;
+    if !target.is_file() {
+        return Err(anyhow!("not a regular file: {}", target.display()));
+    }
+    let file = File::open(&target).await?;
+    let size = file.metadata().await?.len();
+    Ok((target, file, size))
+}
+
 /// Handle an incoming `koyuki.fs` control message (`list` or `pull`).
 pub async fn handle_fs_message(
     client: &IpcClient,
@@ -625,26 +671,11 @@ pub async fn handle_fs_message(
             reply_channel,
             path,
         } => {
-            let dir = resolve_under_home(&home, path.as_deref())?;
-            let mut entries = Vec::new();
-            let mut rd = fs::read_dir(&dir).await?;
-            while let Some(item) = rd.next_entry().await? {
-                let meta = item.metadata().await?;
-                let modified_unix = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                entries.push(FsEntry {
-                    name: item.file_name().to_string_lossy().to_string(),
-                    is_dir: meta.is_dir(),
-                    size: meta.len(),
-                    modified_unix,
-                });
-            }
-            entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-            let body = serde_json::to_vec(&entries)?;
+            let listing = match list_dir(&home, path.as_deref()).await {
+                Ok(entries) => Listing::Entries(entries),
+                Err(err) => Listing::Failed { error: format!("{err:#}") },
+            };
+            let body = serde_json::to_vec(&listing)?;
             let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
             ws.send(WsMessage::Binary(body.into())).await?;
             let _ = ws.close(None).await;
@@ -652,8 +683,7 @@ pub async fn handle_fs_message(
                 to = %from_name,
                 node_id = %from_node_id,
                 request_id = %request_id,
-                dir = %dir.display(),
-                count = entries.len(),
+                path = path.as_deref().unwrap_or("~"),
                 "listed directory for peer"
             );
         }
@@ -662,12 +692,21 @@ pub async fn handle_fs_message(
             reply_channel,
             path,
         } => {
-            let target = resolve_under_home(&home, Some(&path))?;
-            if !target.is_file() {
-                return Err(anyhow!("not a regular file: {}", target.display()));
-            }
-            let mut file = File::open(&target).await?;
-            let size = file.metadata().await?.len();
+            let opened = open_for_pull(&home, &path).await;
+            let (target, mut file, size) = match opened {
+                Ok(found) => found,
+                Err(err) => {
+                    let meta = serde_json::to_vec(&DropMeta {
+                        error: Some(format!("{err:#}")),
+                        ..DropMeta::default()
+                    })?;
+                    let mut ws = client
+                        .open_stream(from_node_id, &reply_channel, &meta)
+                        .await?;
+                    let _ = ws.close(None).await;
+                    return Err(err);
+                }
+            };
             let name = target
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -737,13 +776,13 @@ pub async fn request_fs_list(
     })?;
     let ac = client.clone();
     let ch = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    let accept_task = crate::ipc::AbortOnDrop(tokio::spawn(async move { ac.accept_stream(&ch).await }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     client.send_message(peer_node_id, CHANNEL_FS, req).await?;
 
     let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(15), accept_task)
         .await
-        .context("timed out waiting for directory listing")???;
+        .context("the device did not answer; update Koyuki on it if it is an older version")???;
     let mut buf = Vec::new();
     while let Some(frame) = ws.next().await {
         match frame? {
@@ -752,7 +791,10 @@ pub async fn request_fs_list(
             _ => {}
         }
     }
-    Ok(serde_json::from_slice(&buf)?)
+    match serde_json::from_slice(&buf)? {
+        Listing::Entries(entries) => Ok(entries),
+        Listing::Failed { error } => Err(anyhow!(error)),
+    }
 }
 
 /// Pull a remote file from `peer` and save it atomically to `out_path`.
@@ -771,7 +813,7 @@ pub async fn request_fs_pull(
     })?;
     let ac = client.clone();
     let ch = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    let accept_task = crate::ipc::AbortOnDrop(tokio::spawn(async move { ac.accept_stream(&ch).await }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     client.send_message(peer_node_id, CHANNEL_FS, req).await?;
 
@@ -793,6 +835,9 @@ pub(crate) async fn save_pulled(
         fs::create_dir_all(parent).await?;
     }
     let meta = parse_drop_meta(&notice.meta_b64);
+    if let Some(reason) = meta.error {
+        return Err(anyhow!(reason));
+    }
     let part = out_path.with_extension("pull.part");
     let file = File::create(&part).await?;
     match receive_bytes(ws, file, 0, &meta).await {
@@ -809,6 +854,20 @@ pub(crate) async fn save_pulled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_is_a_plain_list_or_the_reason_it_failed() {
+        // The phone writes the same two shapes by hand (`PhoneFiles.kt`).
+        let list = r#"[{"name":"KoyukiDrop","is_dir":true,"size":0,"modified_unix":0}]"#;
+        match serde_json::from_str(list).unwrap() {
+            Listing::Entries(entries) => assert_eq!(entries[0].name, "KoyukiDrop"),
+            Listing::Failed { error } => panic!("{error}"),
+        }
+        match serde_json::from_str(r#"{"error":"not shared"}"#).unwrap() {
+            Listing::Failed { error } => assert_eq!(error, "not shared"),
+            Listing::Entries(_) => panic!("an error is not a list"),
+        }
+    }
 
     #[test]
     fn sanitize_filename_blocks_traversal_and_bad_chars() {
@@ -852,7 +911,7 @@ mod tests {
 
     #[test]
     fn partial_files_belong_to_one_version_of_a_file() {
-        let meta = |size, modified_ms| DropMeta { name: "a.txt".into(), size, modified_ms, confirm: true, folder: None };
+        let meta = |size, modified_ms| DropMeta { name: "a.txt".into(), size, modified_ms, confirm: true, folder: None, error: None };
         assert_ne!(part_name("a.txt", &meta(10, 1)), part_name("a.txt", &meta(10, 2)));
         assert_ne!(part_name("a.txt", &meta(10, 1)), part_name("a.txt", &meta(11, 1)));
         assert_eq!(part_name("a.txt", &meta(10, 0)), "a.txt.part");

@@ -497,8 +497,8 @@ where
             accept_task.abort();
             return Ok(());
         }
-        res = tokio::time::timeout(Duration::from_secs(45), &mut accept_task) => {
-            res.context("timed out waiting for phone screen share approval")???
+        res = tokio::time::timeout(Duration::from_secs(90), &mut accept_task) => {
+            res.context("nobody approved the screen share on the phone. Open the notification on it, then try again")???
         }
     };
 
@@ -523,6 +523,9 @@ where
                     };
                     let line = String::from_utf8_lossy(&pending[..nl]).trim().to_string();
                     pending.drain(..=nl);
+                    if let Some(reason) = line.strip_prefix("err ") {
+                        return Err(anyhow!("{reason}"));
+                    }
                     let json_str = line
                         .strip_prefix("ok ")
                         .ok_or_else(|| anyhow!("unexpected phone mirror response: {line}"))?;

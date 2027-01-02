@@ -353,7 +353,7 @@ fn ensure_windows_toast_aumid() {
             }
         };
 
-        set_sz("DisplayName", "Koyuki Bridge");
+        set_sz("DisplayName", "Koyuki Lynk");
         set_sz("IconBackgroundColor", "FF22303F");
         if let Some(ref path) = icon_path
             && let Some(s) = path.to_str()
@@ -674,7 +674,7 @@ pub async fn handle_app_message(
             return Err(anyhow!("phone control commands are only handled on phone peers"));
         }
         AppCommand::DeckSync { pages_json } => {
-            let _ = save_deck_pages_json(&pages_json);
+            save_deck_pages_json(&pages_json)?;
             info!(from = %from_name, "saved synced deck pages");
         }
         AppCommand::ChatNote { id, text, ts_ms } => {
@@ -716,7 +716,7 @@ pub async fn request_app_list(client: &IpcClient, peer_node_id: &str) -> Result<
     })?;
     let ac = client.clone();
     let ch = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    let accept_task = crate::ipc::AbortOnDrop(tokio::spawn(async move { ac.accept_stream(&ch).await }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     client.send_message(peer_node_id, CHANNEL_APP, req).await?;
 
@@ -744,7 +744,7 @@ pub async fn request_phone_apps(client: &IpcClient, peer_node_id: &str) -> Resul
     })?;
     let ac = client.clone();
     let ch = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    let accept_task = crate::ipc::AbortOnDrop(tokio::spawn(async move { ac.accept_stream(&ch).await }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     client.send_message(peer_node_id, CHANNEL_APP, req).await?;
 
@@ -775,7 +775,7 @@ pub async fn request_phone_control_status(
     })?;
     let ac = client.clone();
     let ch = reply_channel.clone();
-    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    let accept_task = crate::ipc::AbortOnDrop(tokio::spawn(async move { ac.accept_stream(&ch).await }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     client.send_message(peer_node_id, CHANNEL_APP, req).await?;
 
@@ -833,12 +833,7 @@ pub fn load_deck_pages_json() -> String {
 
 pub fn save_deck_pages_json(raw: &str) -> Result<()> {
     let _: serde_json::Value = serde_json::from_str(raw).context("invalid deck JSON")?;
-    let path = deck_pages_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, raw)?;
-    Ok(())
+    crate::store::write_atomic(&deck_pages_path(), raw.as_bytes())
 }
 
 fn chat_store_path() -> PathBuf {
@@ -848,10 +843,7 @@ fn chat_store_path() -> PathBuf {
 }
 
 pub fn load_chat_messages(limit: usize) -> Vec<ChatMessage> {
-    let mut items = std::fs::read_to_string(chat_store_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<ChatMessage>>(&s).ok())
-        .unwrap_or_default();
+    let mut items = crate::store::read_list::<ChatMessage>(&chat_store_path());
     items.sort_by_key(|m| m.ts_ms);
     if items.len() > limit {
         items.split_off(items.len() - limit)
@@ -861,20 +853,20 @@ pub fn load_chat_messages(limit: usize) -> Vec<ChatMessage> {
 }
 
 pub fn record_chat_message(msg: ChatMessage) {
-    let mut items = load_chat_messages(200);
-    if items.iter().any(|m| m.id == msg.id) {
-        return;
-    }
-    items.push(msg);
-    if items.len() > 200 {
-        items = items.split_off(items.len() - 200);
-    }
     let path = chat_store_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(raw) = serde_json::to_string_pretty(&items) {
-        let _ = std::fs::write(path, raw);
+    let saved = crate::store::with_lock(&path, || {
+        let mut items = load_chat_messages(200);
+        if items.iter().any(|m| m.id == msg.id) {
+            return Ok(());
+        }
+        items.push(msg);
+        if items.len() > 200 {
+            items.remove(0);
+        }
+        crate::store::write_list(&path, &items)
+    });
+    if let Err(err) = saved {
+        warn!("chat message not saved: {err:#}");
     }
 }
 

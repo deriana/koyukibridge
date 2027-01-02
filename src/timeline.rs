@@ -3,11 +3,9 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_TIMELINE_ENTRIES: usize = 300;
-static TIMELINE_LOCK: Mutex<()> = Mutex::new(());
 static TIMELINE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,11 +53,7 @@ fn next_id(ts_ms: u64) -> String {
 }
 
 pub fn load_timeline_at(path: &Path, limit: usize) -> Vec<TimelineEntry> {
-    let _guard = TIMELINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let mut entries = serde_json::from_slice::<Vec<TimelineEntry>>(&bytes).unwrap_or_default();
+    let mut entries = crate::store::read_list::<TimelineEntry>(path);
     entries.sort_by_key(|a| std::cmp::Reverse(a.ts_ms));
     if limit > 0 && entries.len() > limit {
         entries.truncate(limit);
@@ -78,26 +72,15 @@ pub fn record_entry_at(path: &Path, mut entry: TimelineEntry) {
     if entry.id.is_empty() {
         entry.id = next_id(entry.ts_ms);
     }
-    let _guard = TIMELINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entries = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<TimelineEntry>>(&b).ok())
-        .unwrap_or_default();
-    entries.insert(0, entry);
-    entries.sort_by_key(|a| std::cmp::Reverse(a.ts_ms));
-    if entries.len() > MAX_TIMELINE_ENTRIES {
+    let saved = crate::store::with_lock(path, || {
+        let mut entries = crate::store::read_list::<TimelineEntry>(path);
+        entries.insert(0, entry);
+        entries.sort_by_key(|a| std::cmp::Reverse(a.ts_ms));
         entries.truncate(MAX_TIMELINE_ENTRIES);
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_vec_pretty(&entries) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        } else {
-            let _ = std::fs::write(path, &json);
-        }
+        crate::store::write_list(path, &entries)
+    });
+    if let Err(err) = saved {
+        tracing::warn!("timeline entry not saved: {err:#}");
     }
 }
 
@@ -135,11 +118,12 @@ pub fn record_event(
 }
 
 pub fn clear_timeline_at(path: &Path) -> Result<()> {
-    let _guard = TIMELINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
-    Ok(())
+    crate::store::with_lock(path, || {
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    })
 }
 
 pub fn clear_timeline() -> Result<()> {
