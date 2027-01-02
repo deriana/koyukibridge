@@ -90,6 +90,19 @@ export interface ChatMessage {
   outgoing: boolean;
 }
 
+export interface TimelineEntry {
+  id: string;
+  kind: "file" | "folder" | "photo" | "chat" | "url" | "clipboard" | "power" | "ring" | "app" | string;
+  direction: "in" | "out" | string;
+  peer_node_id: string;
+  peer_name: string;
+  title: string;
+  detail: string;
+  bytes?: number;
+  path?: string;
+  ts_ms: number;
+}
+
 export interface PhotoAlbum {
   name: string;
   count: number;
@@ -195,6 +208,7 @@ export interface Shot {
 
 export type TabId =
   | "control"
+  | "timeline"
   | "notifications"
   | "messages"
   | "photos"

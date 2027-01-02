@@ -13,6 +13,7 @@ pub mod screen;
 pub mod sys;
 pub mod theme;
 pub mod term;
+pub mod timeline;
 
 use anyhow::Result;
 use app::{
@@ -231,6 +232,28 @@ pub async fn drop_file_checked(client: &IpcClient, peer: &str, path: &Path) -> R
         });
         total += send_drop_file_in_folder(client, &target.record.node_id, f, folder).await?;
     }
+    let title = root_folder.clone().unwrap_or_else(|| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string()
+    });
+    let kind = if root_folder.is_some() { "folder" } else { "file" };
+    timeline::record_event(
+        kind,
+        "out",
+        &target.record.node_id,
+        &target.record.name,
+        title,
+        format!(
+            "Sent to {} · {} · Files: {}",
+            target.record.name,
+            timeline::format_bytes_human(total),
+            files.len()
+        ),
+        Some(total),
+        Some(path.display().to_string()),
+    );
     Ok((files.len(), total))
 }
 
@@ -300,7 +323,18 @@ pub async fn send_wol_checked(
         mac: mac.to_string(),
         broadcast,
     };
-    send_confirmed(client, &target.record.node_id, CHANNEL_SYS, &command).await
+    send_confirmed(client, &target.record.node_id, CHANNEL_SYS, &command).await?;
+    timeline::record_event(
+        "power",
+        "out",
+        &target.record.node_id,
+        &target.record.name,
+        format!("Wake PC ({mac})"),
+        format!("Wake-on-LAN relayed via {}", target.record.name),
+        None,
+        None,
+    );
+    Ok(())
 }
 
 pub async fn send_power_checked(
@@ -310,7 +344,25 @@ pub async fn send_power_checked(
 ) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
     let command = SysCommand::Power { action };
-    send_confirmed(client, &target.record.node_id, CHANNEL_SYS, &command).await
+    send_confirmed(client, &target.record.node_id, CHANNEL_SYS, &command).await?;
+    let label = match action {
+        PowerAction::Lock => "Lock screen",
+        PowerAction::Unlock => "Unlock screen",
+        PowerAction::Sleep => "Sleep",
+        PowerAction::Reboot => "Restart",
+        PowerAction::Shutdown => "Shut down",
+    };
+    timeline::record_event(
+        "power",
+        "out",
+        &target.record.node_id,
+        &target.record.name,
+        label,
+        format!("Sent power action to {}", target.record.name),
+        None,
+        None,
+    );
+    Ok(())
 }
 
 pub async fn send_open_url_checked(client: &IpcClient, peer: &str, url: &str) -> Result<()> {
@@ -319,7 +371,18 @@ pub async fn send_open_url_checked(client: &IpcClient, peer: &str, url: &str) ->
     let command = AppCommand::OpenUrl {
         url: safe.to_string(),
     };
-    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await?;
+    timeline::record_event(
+        "url",
+        "out",
+        &target.record.node_id,
+        &target.record.name,
+        safe,
+        format!("Opened link on {}", target.record.name),
+        None,
+        None,
+    );
+    Ok(())
 }
 
 pub async fn send_notify_checked(
@@ -348,7 +411,18 @@ pub async fn send_ring_with_sound_checked(
 ) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
     let command = AppCommand::Ring { seconds, sound };
-    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await?;
+    timeline::record_event(
+        "ring",
+        "out",
+        &target.record.node_id,
+        &target.record.name,
+        format!("Ring {}", target.record.name),
+        format!("Rang device for {seconds}s"),
+        None,
+        None,
+    );
+    Ok(())
 }
 
 pub async fn request_phone_control_status_checked(
@@ -413,13 +487,23 @@ pub async fn send_chat_note_checked(
     send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await?;
     let saved = ChatMessage {
         id,
-        peer_node_id: target.record.node_id,
-        peer_name: target.record.name,
-        text: clean,
+        peer_node_id: target.record.node_id.clone(),
+        peer_name: target.record.name.clone(),
+        text: clean.clone(),
         ts_ms,
         outgoing: true,
     };
     record_chat_message(saved.clone());
+    timeline::record_event(
+        "chat",
+        "out",
+        &target.record.node_id,
+        &target.record.name,
+        clean,
+        format!("Sent to {} · Chat", target.record.name),
+        None,
+        None,
+    );
     Ok(saved)
 }
 
@@ -607,7 +691,27 @@ pub async fn pull_remote_fs_checked(
     out_path: &Path,
 ) -> Result<u64> {
     let target = ensure_peer_online(client, peer).await?;
-    request_fs_pull(client, &target.record.node_id, remote_path, out_path).await
+    let bytes = request_fs_pull(client, &target.record.node_id, remote_path, out_path).await?;
+    let title = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(remote_path)
+        .to_string();
+    timeline::record_event(
+        "file",
+        "in",
+        &target.record.node_id,
+        &target.record.name,
+        title,
+        format!(
+            "Downloaded from {} · {}",
+            target.record.name,
+            timeline::format_bytes_human(bytes)
+        ),
+        Some(bytes),
+        Some(out_path.display().to_string()),
+    );
+    Ok(bytes)
 }
 
 pub async fn peek_screen_checked(
@@ -667,12 +771,49 @@ pub async fn pull_remote_photo_checked(
     out_path: &Path,
 ) -> Result<u64> {
     let target = ensure_peer_online(client, peer).await?;
-    request_photo_pull(client, &target.record.node_id, name, id, out_path).await
+    let bytes = request_photo_pull(client, &target.record.node_id, name, id, out_path).await?;
+    timeline::record_event(
+        "photo",
+        "in",
+        &target.record.node_id,
+        &target.record.name,
+        name,
+        format!(
+            "Saved from {} · {} · Photo",
+            target.record.name,
+            timeline::format_bytes_human(bytes)
+        ),
+        Some(bytes),
+        Some(out_path.display().to_string()),
+    );
+    Ok(bytes)
 }
 
 pub async fn backup_photo_checked(client: &IpcClient, peer: &str, file: &Path) -> Result<u64> {
     let target = ensure_peer_online(client, peer).await?;
-    send_photo_backup(client, &target.record.node_id, file).await
+    let bytes = send_photo_backup(client, &target.record.node_id, file).await?;
+    if bytes > 0 {
+        let title = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("photo")
+            .to_string();
+        timeline::record_event(
+            "photo",
+            "out",
+            &target.record.node_id,
+            &target.record.name,
+            title,
+            format!(
+                "Backed up to {} · {} · Photo",
+                target.record.name,
+                timeline::format_bytes_human(bytes)
+            ),
+            Some(bytes),
+            Some(file.display().to_string()),
+        );
+    }
+    Ok(bytes)
 }
 
 pub async fn ssh_proxy_checked(client: &IpcClient, peer: &str, local_port: u16) -> Result<()> {
@@ -854,12 +995,34 @@ async fn run_session(
                                     let clip_guard = guard.clone();
                                     let src_name = from_name.clone();
                                     let src_id = from_node_id.clone();
+                                    let preview = match &pkt {
+                                        clip::ClipPacket::Clip { text, .. } => {
+                                            text.trim().chars().take(120).collect::<String>()
+                                        }
+                                        clip::ClipPacket::Otp { otp, .. } => {
+                                            format!("OTP · {otp}")
+                                        }
+                                        clip::ClipPacket::Image { .. } => "Image clipboard".to_string(),
+                                    };
                                     match tokio::task::spawn_blocking(move || {
                                         apply_incoming_clip(&pkt, &src_name, &src_id, &clip_guard)
                                     })
                                     .await
                                     {
-                                        Ok(Ok(())) => {}
+                                        Ok(Ok(())) => {
+                                            if !preview.is_empty() {
+                                                timeline::record_event(
+                                                    "clipboard",
+                                                    "in",
+                                                    &from_node_id,
+                                                    &from_name,
+                                                    preview,
+                                                    format!("Clipboard synced from {from_name}"),
+                                                    None,
+                                                    None,
+                                                );
+                                            }
+                                        }
                                         Ok(Err(err)) => {
                                             warn!("failed to apply clip from '{from_name}' ({from_node_id}): {err:#}");
                                         }

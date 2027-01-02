@@ -24,6 +24,7 @@ use koyukibridge::photo::{PhotoAlbum, PhotoEntry};
 use koyukibridge::remote::{MediaAction, NowPlaying, collect_now_playing};
 use koyukibridge::rules::{AutomationRule, default_rules_path, load_rules_from, set_rule_enabled_at};
 use koyukibridge::sys::{BridgeCaps, PowerAction, SysStats};
+use koyukibridge::timeline::{TimelineEntry, clear_timeline as clear_timeline_store, load_timeline};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -229,6 +230,56 @@ async fn send_chat_note(peer: String, text: String) -> Result<ChatMessage, Strin
 #[tauri::command]
 fn clear_chat() -> Result<(), String> {
     clear_chat_messages().map_err(err_str)
+}
+
+#[tauri::command]
+fn list_timeline(limit: usize) -> Vec<TimelineEntry> {
+    load_timeline(limit)
+}
+
+#[tauri::command]
+fn clear_timeline() -> Result<(), String> {
+    clear_timeline_store().map_err(err_str)
+}
+
+#[tauri::command]
+fn reveal_path(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Err("File or folder no longer exists on disk".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if target.is_file() {
+            std::process::Command::new("explorer.exe")
+                .args(["/select,", &path])
+                .spawn()
+                .map_err(err_str)?;
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(&path)
+                .spawn()
+                .map_err(err_str)?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = if target.is_file() {
+            target.parent().unwrap_or(&target)
+        } else {
+            &target
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(err_str)?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Err("Reveal in folder is unsupported on this OS".into())
+    }
 }
 
 #[tauri::command]
@@ -806,6 +857,9 @@ fn main() {
             list_chat_messages,
             send_chat_note,
             clear_chat,
+            list_timeline,
+            clear_timeline,
+            reveal_path,
             open_url,
             list_apps,
             list_phone_apps,

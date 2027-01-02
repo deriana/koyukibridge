@@ -509,7 +509,18 @@ pub async fn handle_app_message(
                 "opening handed-off URL"
             );
             let safe = safe.to_string();
+            let for_log = safe.clone();
             tokio::task::spawn_blocking(move || open_url_local(&safe)).await??;
+            crate::timeline::record_event(
+                "url",
+                "in",
+                from_node_id,
+                from_name,
+                for_log,
+                format!("Link opened from {from_name}"),
+                None,
+                None,
+            );
         }
         AppCommand::Notify { title, body } => {
             info!(
@@ -611,6 +622,16 @@ pub async fn handle_app_message(
                 "launching allowlisted app"
             );
             launch_app_local(&alias)?;
+            crate::timeline::record_event(
+                "app",
+                "in",
+                from_node_id,
+                from_name,
+                format!("Launched {alias}"),
+                format!("Started by {from_name}"),
+                None,
+                None,
+            );
         }
         AppCommand::ListApps {
             request_id,
@@ -630,6 +651,16 @@ pub async fn handle_app_message(
         AppCommand::Ring { seconds, .. } => {
             info!(from = %from_name, node_id = %from_node_id, seconds = seconds, "ringing device");
             ring_local(seconds);
+            crate::timeline::record_event(
+                "ring",
+                "in",
+                from_node_id,
+                from_name,
+                format!("Rung by {from_name}"),
+                format!("Ring alert ({seconds}s)"),
+                None,
+                None,
+            );
         }
         AppCommand::RingStop => {
             info!(from = %from_name, node_id = %from_node_id, "stopping device ring");
@@ -658,6 +689,16 @@ pub async fn handle_app_message(
                     ts_ms: ts,
                     outgoing: false,
                 });
+                crate::timeline::record_event(
+                    "chat",
+                    "in",
+                    from_node_id,
+                    from_name,
+                    clean.clone(),
+                    format!("From {from_name} · Chat"),
+                    None,
+                    None,
+                );
                 notify_local(&format!("Chat · {from_name}"), &clean);
             }
         }

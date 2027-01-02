@@ -10,6 +10,7 @@ import { Notifications } from "./pages/notifications";
 import { Applications, Control, Monitor } from "./pages/peer";
 import { Photos } from "./pages/photos";
 import { Settings, Terminal } from "./pages/system";
+import { Timeline } from "./pages/timeline";
 import { Clipboard, Files, Screen } from "./pages/workspace";
 import type { ActiveCall, BridgeSettings, Ctx, PeerView, Shot, TabId, Transfer } from "./types";
 import { Btn, Icon, Skeleton, deviceIcon, formatBytes, inferDeviceKind } from "./ui";
@@ -19,6 +20,7 @@ const PHONE_NAV: { group: string; items: { id: TabId; label: string; icon: IconN
     group: "PHONE",
     items: [
       { id: "control", label: "Home", icon: "home" },
+      { id: "timeline", label: "Timeline", icon: "history" },
       { id: "notifications", label: "Notifications", icon: "notifications" },
       { id: "messages", label: "Messages", icon: "chat" },
       { id: "photos", label: "Photos", icon: "photo_library" },
@@ -36,6 +38,7 @@ const PC_NAV: { group: string; items: { id: TabId; label: string; icon: IconName
     group: "DEVICE",
     items: [
       { id: "control", label: "Home", icon: "home" },
+      { id: "timeline", label: "Timeline", icon: "history" },
       { id: "files", label: "Files & Drop", icon: "folder_open" },
       { id: "clipboard", label: "Clipboard & OTP", icon: "content_paste" },
       { id: "screen", label: "Remote Screen", icon: "screenshot_monitor" },
@@ -56,6 +59,7 @@ const PC_NAV: { group: string; items: { id: TabId; label: string; icon: IconName
 
 const PAGES: Record<TabId, ComponentType<{ ctx: Ctx }>> = {
   control: Control,
+  timeline: Timeline,
   notifications: Notifications,
   messages: Messages,
   photos: Photos,

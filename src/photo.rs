@@ -164,6 +164,23 @@ pub async fn receive_photo_backup(
         bytes = total,
         "photo backup saved"
     );
+    crate::timeline::record_event(
+        "photo",
+        "in",
+        &notice.from_node_id,
+        &notice.from_name,
+        dest.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
+        format!(
+            "Saved from {} · {} · Photo",
+            notice.from_name,
+            crate::timeline::format_bytes_human(total)
+        ),
+        Some(total),
+        Some(dest.display().to_string()),
+    );
     Ok(Some(dest))
 }
 

@@ -5,7 +5,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import type { IconName } from "../icons";
-import type { BridgeCaps, ChatMessage, Ctx, MirrorView, MirroredNotif, NowPlaying, PhoneAppEntry, PhoneControlStatus, SysStats } from "../types";
+import type { BridgeCaps, ChatMessage, Ctx, MirrorView, MirroredNotif, NowPlaying, PhoneAppEntry, PhoneControlStatus, SysStats, TimelineEntry } from "../types";
+import { timelineIcon } from "./timeline";
 import {
   Btn,
   DeviceFrame,
@@ -112,6 +113,11 @@ export function Control({ ctx }: { ctx: Ctx }) {
     () => invoke<ChatMessage[]>("list_chat_messages", { limit: 40 }).catch(() => [] as ChatMessage[]),
     [ctx.name],
   );
+  const timelineList = useLoad(
+    true,
+    () => invoke<TimelineEntry[]>("list_timeline", { limit: 8 }).catch(() => [] as TimelineEntry[]),
+    [ctx.name],
+  );
 
   const [url, setUrl] = useState("");
   const [title, setTitle] = useState("");
@@ -129,9 +135,10 @@ export function Control({ ctx }: { ctx: Ctx }) {
       void localMedia.reload();
       if (isPhone) void recentNotifs.reload();
       void chatList.reload();
+      void timelineList.reload();
     }, 5000);
     return () => window.clearInterval(t);
-  }, [online, isPhone, peerMedia.reload, localMedia.reload, recentNotifs.reload, chatList.reload]);
+  }, [online, isPhone, peerMedia.reload, localMedia.reload, recentNotifs.reload, chatList.reload, timelineList.reload]);
 
   useEffect(() => {
     return () => {
@@ -720,25 +727,54 @@ export function Control({ ctx }: { ctx: Ctx }) {
               <section className="card">
                 <div className="between">
                   <h2>Timeline</h2>
-                  <Btn look="sm link" onClick={() => ctx.go("files")}>
+                  <Btn look="sm link" onClick={() => ctx.go("timeline")}>
                     View all
                   </Btn>
                 </div>
-                {ctx.transfers.length === 0 ? (
-                  <span className="sub">Recent file transfers will appear here.</span>
-                ) : (
+                {ctx.transfers.some((t) => t.state === "active") && (
                   <div className="stack" style={{ gap: 6 }}>
-                    {ctx.transfers.slice(0, 5).map((t) => (
-                      <div key={t.id} className="between">
-                        <div className="file truncate">
-                          <Icon
-                            name={t.direction === "up" ? "arrow_upward" : "arrow_downward"}
-                            size={15}
-                            className={t.state === "failed" ? "t-err" : "accent"}
-                          />
-                          <span className="mono truncate">{t.name}</span>
+                    {ctx.transfers
+                      .filter((t) => t.state === "active")
+                      .slice(0, 3)
+                      .map((t) => (
+                        <div key={`active-${t.id}`} className="between">
+                          <div className="file truncate">
+                            <Icon
+                              name={t.direction === "up" ? "arrow_upward" : "arrow_downward"}
+                              size={15}
+                              className="accent"
+                            />
+                            <span className="mono truncate">{t.name}</span>
+                          </div>
+                          <span className="sub nowrap">transferring...</span>
                         </div>
-                        <span className="sub nowrap">{t.detail || t.state}</span>
+                      ))}
+                  </div>
+                )}
+                {!(timelineList.data?.length) ? (
+                  <span className="sub">Recent files, photos, chat, links & actions will appear here.</span>
+                ) : (
+                  <div className="stack" style={{ gap: 8 }}>
+                    {timelineList.data.slice(0, 5).map((item) => (
+                      <div key={item.id} className="row nowrap" style={{ gap: 10, alignItems: "flex-start" }}>
+                        <Icon
+                          name={timelineIcon(item.kind)}
+                          size={16}
+                          className={item.direction === "out" ? "accent" : "t-ok"}
+                        />
+                        <div className="stack truncate" style={{ flex: 1, gap: 1 }}>
+                          <div className="between" style={{ gap: 8 }}>
+                            <span className="truncate" style={{ fontWeight: 500 }} title={item.title}>
+                              {item.title}
+                            </span>
+                            <span className="sub" style={{ fontSize: 11, flex: "none" }}>
+                              {formatTime(item.ts_ms)}
+                            </span>
+                          </div>
+                          <span className="sub truncate" style={{ fontSize: 12 }} title={item.detail}>
+                            {item.detail}
+                          </span>
+                        </div>
                       </div>
                     ))}
                   </div>
