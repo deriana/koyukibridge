@@ -46,6 +46,17 @@ pub enum SysCommand {
         #[serde(default = "default_sys_channel")]
         reply_channel: String,
     },
+    WallpaperRequest {
+        request_id: String,
+        #[serde(default = "default_sys_channel")]
+        reply_channel: String,
+        #[serde(default = "default_wallpaper_dim")]
+        max_dim: u32,
+    },
+}
+
+fn default_wallpaper_dim() -> u32 {
+    480
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,6 +65,54 @@ pub struct BridgeCaps {
     pub os: String,
     pub can_unlock: bool,
     pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_kind: Option<String>,
+}
+
+pub fn detect_device_kind() -> String {
+    if let Some(override_kind) = crate::config::load_settings().device_kind {
+        return override_kind;
+    }
+    static DETECTED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            {
+                let has_bat = std::fs::read_dir("/sys/class/power_supply")
+                    .ok()
+                    .map(|mut rd| {
+                        rd.any(|e| {
+                            e.ok()
+                                .and_then(|x| x.file_name().into_string().ok())
+                                .is_some_and(|n| n.starts_with("BAT"))
+                        })
+                    })
+                    .unwrap_or(false);
+                if has_bat { "laptop".into() } else { "desktop".into() }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let out = std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Measure-Object).Count",
+                    ])
+                    .output()
+                    .ok();
+                let count: u32 = out
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+                if count > 0 { "laptop".into() } else { "desktop".into() }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                "desktop".into()
+            }
+        })
+        .clone()
 }
 
 pub fn local_caps() -> BridgeCaps {
@@ -69,7 +128,9 @@ pub fn local_caps() -> BridgeCaps {
         "remote_shot",
         "remote_peek_delta",
         "remote_media",
+        "now_playing",
         "remote_input",
+        "wallpaper",
         "power_lock",
         "app_launch",
         "app_notify",
@@ -92,6 +153,7 @@ pub fn local_caps() -> BridgeCaps {
         os: std::env::consts::OS.to_string(),
         can_unlock,
         features: features.into_iter().map(String::from).collect(),
+        device_kind: Some(detect_device_kind()),
     }
 }
 
@@ -106,6 +168,8 @@ pub struct SysStats {
     pub disk_total_gb: u64,
     pub battery_percent: Option<u8>,
     pub gpu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_kind: Option<String>,
 }
 
 static SYS_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -289,6 +353,7 @@ pub fn collect_stats() -> Result<SysStats> {
             disk_total_gb,
             battery_percent,
             gpu,
+            device_kind: Some(detect_device_kind()),
         })
     }
 
@@ -322,6 +387,7 @@ pub fn collect_stats() -> Result<SysStats> {
             disk_total_gb: v["disk_total_gb"].as_u64().unwrap_or(0),
             battery_percent: v["battery"].as_u64().map(|b| b.min(100) as u8),
             gpu,
+            device_kind: Some(detect_device_kind()),
         })
     }
 
@@ -337,7 +403,127 @@ pub fn collect_stats() -> Result<SysStats> {
             disk_total_gb: 0,
             battery_percent: None,
             gpu,
+            device_kind: Some(detect_device_kind()),
         })
+    }
+}
+
+/// Capture the local desktop wallpaper as a lightweight JPEG thumbnail.
+pub fn capture_wallpaper_jpeg(max_dim: u32) -> Result<Vec<u8>> {
+    let dim = max_dim.clamp(120, 960);
+    let path = find_local_wallpaper_path()
+        .ok_or_else(|| anyhow!("no desktop wallpaper image found on this device"))?;
+    let mut decoder = image::ImageReader::open(&path)
+        .with_context(|| format!("could not open wallpaper {}", path.display()))?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
+    let mut img = image::DynamicImage::from_decoder(decoder)?.thumbnail(dim, dim);
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 78)
+        .encode_image(&img.to_rgb8())?;
+    Ok(jpeg)
+}
+
+fn find_local_wallpaper_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETDESKWALLPAPER, SystemParametersInfoW,
+        };
+        let mut buf = [0u16; 512];
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETDESKWALLPAPER,
+                buf.len() as u32,
+                buf.as_mut_ptr() as *mut _,
+                0,
+            )
+        };
+        if ok != 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            if len > 0 {
+                let p = std::path::PathBuf::from(OsString::from_wide(&buf[..len]));
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let transcoded = std::path::PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Themes")
+                .join("TranscodedWallpaper");
+            if transcoded.is_file() {
+                return Some(transcoded);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Try swww (Hyprland/Wayland)
+        if let Ok(out) = std::process::Command::new("swww").arg("query").output()
+            && out.status.success()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                if let Some(idx) = line.find("image:") {
+                    let candidate = std::path::PathBuf::from(line[idx + 6..].trim());
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        // Try hyprpaper active list
+        if let Ok(out) = std::process::Command::new("hyprctl")
+            .args(["hyprpaper", "listactive"])
+            .output()
+            && out.status.success()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                if let Some((_, rhs)) = line.split_once('=') {
+                    let candidate = std::path::PathBuf::from(rhs.trim());
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        // Try GNOME gsettings
+        if let Ok(out) = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.background", "picture-uri-dark"])
+            .output()
+            .or_else(|_| {
+                std::process::Command::new("gsettings")
+                    .args(["get", "org.gnome.desktop.background", "picture-uri"])
+                    .output()
+            })
+            && out.status.success()
+        {
+            let raw = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .trim_matches('\'')
+                .to_string();
+            let stripped = raw.strip_prefix("file://").unwrap_or(&raw);
+            let candidate = std::path::PathBuf::from(stripped);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        None
     }
 }
 
@@ -406,8 +592,50 @@ pub async fn handle_sys_message(
             let _ = ws.close(None).await;
             info!(to = %from_name, request_id = %request_id, "sent bridge capabilities");
         }
+        SysCommand::WallpaperRequest {
+            request_id,
+            reply_channel,
+            max_dim,
+        } => {
+            let jpeg = tokio::task::spawn_blocking(move || capture_wallpaper_jpeg(max_dim)).await?;
+            let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
+            if let Ok(bytes) = jpeg {
+                ws.send(WsMessage::Binary(bytes.into())).await?;
+            }
+            let _ = ws.close(None).await;
+            info!(to = %from_name, request_id = %request_id, "served wallpaper preview");
+        }
     }
     Ok(())
+}
+
+/// Request a small JPEG thumbnail of the peer's current wallpaper.
+pub async fn request_wallpaper(client: &IpcClient, peer: &str, max_dim: u32) -> Result<Vec<u8>> {
+    let request_id = new_request_id();
+    let reply_channel = reply_channel_for(&request_id);
+    let req = serde_json::to_vec(&SysCommand::WallpaperRequest {
+        request_id,
+        reply_channel: reply_channel.clone(),
+        max_dim,
+    })?;
+    let ac = client.clone();
+    let ch = reply_channel.clone();
+    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.send_message(peer, CHANNEL_SYS, req).await?;
+
+    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(12), accept_task)
+        .await
+        .context("timed out waiting for wallpaper stream")???;
+    let mut buf = Vec::new();
+    while let Some(frame) = ws.next().await {
+        match frame? {
+            WsMessage::Binary(b) => buf.extend_from_slice(&b),
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    Ok(buf)
 }
 
 /// Request engine capabilities and version from an online peer.

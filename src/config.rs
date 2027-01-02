@@ -19,6 +19,8 @@ pub struct BridgeSettings {
     pub auto_backup_peer: Option<String>,
     pub theme_sync: bool,
     pub scrcpy_dir: Option<PathBuf>,
+    /// Optional form-factor override for device preview (`"laptop"` or `"desktop"`).
+    pub device_kind: Option<String>,
 }
 
 impl Default for BridgeSettings {
@@ -36,6 +38,7 @@ impl Default for BridgeSettings {
             auto_backup_peer: None,
             theme_sync: true,
             scrcpy_dir: None,
+            device_kind: None,
         }
     }
 }
@@ -99,6 +102,18 @@ pub fn apply_setting_kv(settings: &mut BridgeSettings, key: &str, value: &str) -
                 None
             } else {
                 Some(PathBuf::from(v))
+            };
+        }
+        "device_kind" => {
+            let v = value.trim().to_ascii_lowercase();
+            settings.device_kind = match v.as_str() {
+                "" | "auto" | "none" => None,
+                "laptop" | "desktop" => Some(v),
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "invalid device_kind '{other}' (expected auto, laptop, or desktop)"
+                    ));
+                }
             };
         }
         other => return Err(anyhow::anyhow!("unknown config key '{other}'")),

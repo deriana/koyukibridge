@@ -74,8 +74,62 @@ pub enum AppCommand {
     Launch { alias: String },
     ListApps { request_id: String, reply_channel: String },
     PhoneApps { request_id: String, reply_channel: String },
-    Ring { #[serde(default = "default_ring_secs")] seconds: u32 },
+    Ring {
+        #[serde(default = "default_ring_secs")]
+        seconds: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sound: Option<String>,
+    },
     RingStop,
+    PhoneControlStatus {
+        request_id: String,
+        reply_channel: String,
+    },
+    PhoneControl {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<i32>,
+    },
+    TypeOnPhone {
+        text: String,
+    },
+    DeckSync {
+        pages_json: String,
+    },
+    PhoneMirrorStart {
+        stream_channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<String>,
+    },
+    PhoneInput {
+        action: String,
+        #[serde(default)]
+        x: i32,
+        #[serde(default)]
+        y: i32,
+        #[serde(default)]
+        x2: i32,
+        #[serde(default)]
+        y2: i32,
+        #[serde(default)]
+        duration_ms: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhoneControlStatus {
+    pub ring_mode: String,
+    pub media_volume: u8,
+    pub ring_volume: u8,
+    pub dnd: bool,
+    pub brightness: u8,
+    pub flashlight: bool,
+    #[serde(default)]
+    pub can_control_flashlight: bool,
+    #[serde(default)]
+    pub accessibility_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -557,13 +611,24 @@ pub async fn handle_app_message(
         AppCommand::PhoneApps { .. } => {
             return Err(anyhow!("phone_apps is only handled on phone peers"));
         }
-        AppCommand::Ring { seconds } => {
+        AppCommand::Ring { seconds, .. } => {
             info!(from = %from_name, node_id = %from_node_id, seconds = seconds, "ringing device");
             ring_local(seconds);
         }
         AppCommand::RingStop => {
             info!(from = %from_name, node_id = %from_node_id, "stopping device ring");
             ring_stop_local();
+        }
+        AppCommand::PhoneControlStatus { .. }
+        | AppCommand::PhoneControl { .. }
+        | AppCommand::TypeOnPhone { .. }
+        | AppCommand::PhoneMirrorStart { .. }
+        | AppCommand::PhoneInput { .. } => {
+            return Err(anyhow!("phone control commands are only handled on phone peers"));
+        }
+        AppCommand::DeckSync { pages_json } => {
+            let _ = save_deck_pages_json(&pages_json);
+            info!(from = %from_name, "saved synced deck pages");
         }
     }
     Ok(())
@@ -623,6 +688,85 @@ pub async fn request_phone_apps(client: &IpcClient, peer_node_id: &str) -> Resul
         }
     }
     Ok(serde_json::from_slice(&buf)?)
+}
+
+/// Request live phone control state (ringer mode, volume, DND, flashlight, accessibility).
+pub async fn request_phone_control_status(
+    client: &IpcClient,
+    peer_node_id: &str,
+) -> Result<PhoneControlStatus> {
+    let request_id = new_app_request_id();
+    let reply_channel = format!("{CHANNEL_APP}.{request_id}");
+    let req = serde_json::to_vec(&AppCommand::PhoneControlStatus {
+        request_id,
+        reply_channel: reply_channel.clone(),
+    })?;
+    let ac = client.clone();
+    let ch = reply_channel.clone();
+    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.send_message(peer_node_id, CHANNEL_APP, req).await?;
+
+    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(10), accept_task)
+        .await
+        .context("timed out waiting for phone control status")???;
+    let mut buf = Vec::new();
+    while let Some(frame) = ws.next().await {
+        match frame? {
+            WsMessage::Binary(b) => buf.extend_from_slice(&b),
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    if buf.is_empty() {
+        return Ok(PhoneControlStatus::default());
+    }
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+fn deck_pages_path() -> PathBuf {
+    koyuki_core::KoyukiPaths::detect()
+        .map(|p| p.root.join("bridge-deck.json"))
+        .unwrap_or_else(|_| PathBuf::from("bridge-deck.json"))
+}
+
+pub fn default_deck_pages_json() -> String {
+    serde_json::json!([
+        {
+            "id": "main",
+            "name": "Main",
+            "tiles": [
+                { "id": "t-play", "label": "Play / pause", "sub": "Media key", "kind": "media", "value": "play_pause", "icon": "play_pause" },
+                { "id": "t-prev", "label": "Previous", "sub": "Media key", "kind": "media", "value": "prev", "icon": "skip_previous" },
+                { "id": "t-next", "label": "Next", "sub": "Media key", "kind": "media", "value": "next", "icon": "skip_next" },
+                { "id": "t-vdown", "label": "Volume down", "sub": "-5%", "kind": "media", "value": "vol_down", "icon": "volume_down" },
+                { "id": "t-vup", "label": "Volume up", "sub": "+5%", "kind": "media", "value": "vol_up", "icon": "volume_up" },
+                { "id": "t-mute", "label": "Mute audio", "sub": "Speaker", "kind": "media", "value": "mute", "icon": "volume_off" },
+                { "id": "t-desktop", "label": "Show desktop", "sub": "Win + D", "kind": "combo", "value": "super+d", "icon": "screenshot_monitor" },
+                { "id": "t-switch", "label": "Switch window", "sub": "Alt + Tab", "kind": "combo", "value": "alt+tab", "icon": "apps" },
+                { "id": "t-shot", "label": "Screenshot", "sub": "Win + Shift + S", "kind": "combo", "value": "super+shift+s", "icon": "photo_camera" },
+                { "id": "t-lock", "label": "Lock PC", "sub": "Win + L", "kind": "lock", "value": "", "icon": "lock" }
+            ]
+        }
+    ])
+    .to_string()
+}
+
+pub fn load_deck_pages_json() -> String {
+    std::fs::read_to_string(deck_pages_path())
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_deck_pages_json)
+}
+
+pub fn save_deck_pages_json(raw: &str) -> Result<()> {
+    let _: serde_json::Value = serde_json::from_str(raw).context("invalid deck JSON")?;
+    let path = deck_pages_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, raw)?;
+    Ok(())
 }
 
 #[cfg(test)]

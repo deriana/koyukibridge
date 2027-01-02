@@ -16,8 +16,8 @@ pub mod term;
 
 use anyhow::Result;
 use app::{
-    AppCommand, CHANNEL_APP, PhoneAppEntry, handle_app_message, request_app_list,
-    request_phone_apps, validate_http_url,
+    AppCommand, CHANNEL_APP, PhoneAppEntry, PhoneControlStatus, handle_app_message,
+    request_app_list, request_phone_apps, request_phone_control_status, validate_http_url,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -30,19 +30,21 @@ use fs::{
 use ipc::{Backoff, build_ipc_client};
 use koyuki_ipc::{IpcClient, IpcEvent};
 use photo::{
-    CHANNEL_PHOTO, PhotoEntry, handle_photo_message, receive_photo_backup, request_photo_list,
-    request_photo_pull, request_photo_thumb, run_photo_backup_watcher, send_photo_backup,
+    CHANNEL_PHOTO, PhotoAlbum, PhotoEntry, handle_photo_message, receive_photo_backup,
+    request_photo_albums, request_photo_list, request_photo_pull, request_photo_thumb,
+    run_photo_backup_watcher, send_photo_backup,
 };
 use remote::{
-    CHANNEL_REMOTE, CHANNEL_REMOTE_INPUT, InputAction, MediaAction, RemoteCommand,
-    handle_remote_message, receive_remote_input_stream, request_screen_peek, request_screenshot,
+    CHANNEL_REMOTE, CHANNEL_REMOTE_INPUT, InputAction, MediaAction, NowPlaying, RemoteCommand,
+    handle_remote_message, receive_remote_input_stream, request_now_playing, request_screen_peek,
+    request_screenshot,
 };
 use screen::{CHANNEL_REMOTE_SCREEN, receive_remote_screen_stream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use sys::{
     BridgeCaps, CHANNEL_SYS, PowerAction, SysCommand, SysStats, handle_sys_message, request_caps,
-    request_sys_stats,
+    request_sys_stats, request_wallpaper,
 };
 use term::{CHANNEL_TERM, handle_term_message, run_ssh_proxy, run_ssh_session, run_ssh_stdio};
 use theme::{CHANNEL_THEME, handle_theme_message};
@@ -253,6 +255,20 @@ pub async fn request_caps_checked(client: &IpcClient, peer: &str) -> Result<Brid
     request_caps(client, &target.record.node_id).await
 }
 
+pub async fn request_wallpaper_checked(
+    client: &IpcClient,
+    peer: &str,
+    max_dim: u32,
+) -> Result<Vec<u8>> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_wallpaper(client, &target.record.node_id, max_dim).await
+}
+
+pub async fn request_now_playing_checked(client: &IpcClient, peer: &str) -> Result<NowPlaying> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_now_playing(client, &target.record.node_id).await
+}
+
 pub async fn send_wol_checked(
     client: &IpcClient,
     peer: &str,
@@ -302,9 +318,101 @@ pub async fn send_notify_checked(
 }
 
 pub async fn send_ring_checked(client: &IpcClient, peer: &str, seconds: u32) -> Result<()> {
+    send_ring_with_sound_checked(client, peer, seconds, None).await
+}
+
+pub async fn send_ring_with_sound_checked(
+    client: &IpcClient,
+    peer: &str,
+    seconds: u32,
+    sound: Option<String>,
+) -> Result<()> {
     let target = ensure_peer_online(client, peer).await?;
-    let command = AppCommand::Ring { seconds };
+    let command = AppCommand::Ring { seconds, sound };
     send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
+}
+
+pub async fn request_phone_control_status_checked(
+    client: &IpcClient,
+    peer: &str,
+) -> Result<PhoneControlStatus> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_phone_control_status(client, &target.record.node_id).await
+}
+
+pub async fn send_phone_control_checked(
+    client: &IpcClient,
+    peer: &str,
+    action: &str,
+    value: Option<i32>,
+) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let command = AppCommand::PhoneControl {
+        action: action.to_string(),
+        value,
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
+}
+
+pub async fn send_type_on_phone_checked(client: &IpcClient, peer: &str, text: &str) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let command = AppCommand::TypeOnPhone {
+        text: text.to_string(),
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
+}
+
+pub async fn send_deck_sync_checked(
+    client: &IpcClient,
+    peer: &str,
+    pages_json: &str,
+) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let command = AppCommand::DeckSync {
+        pages_json: pages_json.to_string(),
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
+}
+
+pub async fn send_phone_mirror_start_checked(
+    client: &IpcClient,
+    peer: &str,
+    stream_channel: &str,
+    quality: Option<String>,
+) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let command = AppCommand::PhoneMirrorStart {
+        stream_channel: stream_channel.to_string(),
+        quality,
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_phone_input_checked(
+    client: &IpcClient,
+    peer: &str,
+    action: &str,
+    x: i32,
+    y: i32,
+    x2: i32,
+    y2: i32,
+    duration_ms: u32,
+    text: Option<String>,
+) -> Result<()> {
+    let target = ensure_peer_online(client, peer).await?;
+    let command = AppCommand::PhoneInput {
+        action: action.to_string(),
+        x,
+        y,
+        x2,
+        y2,
+        duration_ms,
+        text,
+    };
+    client
+        .send_message(&target.record.node_id, CHANNEL_APP, serde_json::to_vec(&command)?)
+        .await
 }
 
 pub async fn send_ring_stop_checked(client: &IpcClient, peer: &str) -> Result<()> {
@@ -470,8 +578,26 @@ pub async fn list_remote_photos_checked(
     limit: usize,
     offset: usize,
 ) -> Result<Vec<PhotoEntry>> {
+    list_remote_photos_in_album_checked(client, peer, limit, offset, None).await
+}
+
+pub async fn list_remote_photos_in_album_checked(
+    client: &IpcClient,
+    peer: &str,
+    limit: usize,
+    offset: usize,
+    album: Option<String>,
+) -> Result<Vec<PhotoEntry>> {
     let target = ensure_peer_online(client, peer).await?;
-    request_photo_list(client, &target.record.node_id, limit, offset).await
+    request_photo_list(client, &target.record.node_id, limit, offset, album).await
+}
+
+pub async fn list_remote_photo_albums_checked(
+    client: &IpcClient,
+    peer: &str,
+) -> Result<Vec<PhotoAlbum>> {
+    let target = ensure_peer_online(client, peer).await?;
+    request_photo_albums(client, &target.record.node_id).await
 }
 
 pub async fn remote_photo_thumb_checked(

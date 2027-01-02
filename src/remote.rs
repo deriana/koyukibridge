@@ -49,9 +49,27 @@ pub enum InputAction {
     MouseTo { x: i32, y: i32 },
     MouseClick { button: String },
     MouseButton { button: String, down: bool },
-    MouseScroll { dy: i32 },
+    MouseScroll {
+        dy: i32,
+        #[serde(default)]
+        dx: i32,
+    },
     KeyType { text: String },
     KeyCombo { keys: String },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NowPlaying {
+    pub active: bool,
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub app: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub artwork_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,6 +90,11 @@ pub enum RemoteCommand {
     },
     Media {
         action: MediaAction,
+    },
+    MediaStatusRequest {
+        request_id: String,
+        #[serde(default = "default_remote_channel")]
+        reply_channel: String,
     },
     Input {
         action: InputAction,
@@ -328,10 +351,10 @@ pub fn validate_input_action(action: &InputAction) -> Result<()> {
         InputAction::MouseClick { button } | InputAction::MouseButton { button, .. } => {
             validate_button(button)?;
         }
-        InputAction::MouseScroll { dy } => {
-            if dy.abs() > MAX_SCROLL_DELTA {
+        InputAction::MouseScroll { dy, dx } => {
+            if dy.abs() > MAX_SCROLL_DELTA || dx.abs() > MAX_SCROLL_DELTA {
                 return Err(anyhow!(
-                    "mouse_scroll delta ({dy}) exceeds bound {MAX_SCROLL_DELTA}"
+                    "mouse_scroll delta ({dx}, {dy}) exceeds bound {MAX_SCROLL_DELTA}"
                 ));
             }
         }
@@ -353,9 +376,9 @@ mod win_input {
     use anyhow::{Result, anyhow};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
+        KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
         VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
         VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU,
         VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS,
@@ -471,9 +494,15 @@ mod win_input {
         send_inputs(&[mouse_event(0, 0, 0, down), mouse_event(0, 0, 0, up)])
     }
 
-    pub fn mouse_scroll(dy: i32) -> Result<()> {
-        let amount = (dy * WHEEL_DELTA) as u32;
-        send_inputs(&[mouse_event(0, 0, amount, MOUSEEVENTF_WHEEL)])
+    pub fn mouse_scroll(dy: i32, dx: i32) -> Result<()> {
+        let mut events = Vec::with_capacity(2);
+        if dy != 0 {
+            events.push(mouse_event(0, 0, (dy * WHEEL_DELTA) as u32, MOUSEEVENTF_WHEEL));
+        }
+        if dx != 0 {
+            events.push(mouse_event(0, 0, (dx * WHEEL_DELTA) as u32, MOUSEEVENTF_HWHEEL));
+        }
+        send_inputs(&events)
     }
 
     pub fn key_type(text: &str) -> Result<()> {
@@ -623,11 +652,12 @@ mod linux_input {
         run_tool("ydotool", &["click", &code], "is ydotoold running?")
     }
 
-    pub fn mouse_scroll(dy: i32) -> Result<()> {
+    pub fn mouse_scroll(dy: i32, dx: i32) -> Result<()> {
+        let x = dx.to_string();
         let y = dy.to_string();
         run_tool(
             "ydotool",
-            &["mousemove", "--wheel", "--", "0", &y],
+            &["mousemove", "--wheel", "--", &x, &y],
             "is ydotoold running?",
         )
     }
@@ -745,7 +775,7 @@ pub fn execute_input_action(action: &InputAction) -> Result<()> {
             InputAction::MouseTo { x, y } => win_input::mouse_to(*x, *y),
             InputAction::MouseClick { button } => win_input::mouse_click(button),
             InputAction::MouseButton { button, down } => win_input::mouse_button(button, *down),
-            InputAction::MouseScroll { dy } => win_input::mouse_scroll(*dy),
+            InputAction::MouseScroll { dy, dx } => win_input::mouse_scroll(*dy, *dx),
             InputAction::KeyType { text } => win_input::key_type(text),
             InputAction::KeyCombo { keys } => {
                 let parsed = parse_key_combo(keys)?;
@@ -761,7 +791,7 @@ pub fn execute_input_action(action: &InputAction) -> Result<()> {
             InputAction::MouseTo { x, y } => linux_input::mouse_to(*x, *y),
             InputAction::MouseClick { button } => linux_input::mouse_click(button),
             InputAction::MouseButton { button, down } => linux_input::mouse_button(button, *down),
-            InputAction::MouseScroll { dy } => linux_input::mouse_scroll(*dy),
+            InputAction::MouseScroll { dy, dx } => linux_input::mouse_scroll(*dy, *dx),
             InputAction::KeyType { text } => linux_input::key_type(text),
             InputAction::KeyCombo { keys } => {
                 let parsed = parse_key_combo(keys)?;
@@ -966,6 +996,24 @@ pub async fn handle_remote_message(
             );
             tokio::task::spawn_blocking(move || execute_media_action(action)).await??;
         }
+        RemoteCommand::MediaStatusRequest {
+            request_id,
+            reply_channel,
+        } => {
+            let status = tokio::task::spawn_blocking(collect_now_playing)
+                .await
+                .unwrap_or_default();
+            let body = serde_json::to_vec(&status)?;
+            let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
+            ws.send(WsMessage::Binary(body.into())).await?;
+            let _ = ws.close(None).await;
+            info!(
+                to = %from_name,
+                request_id = %request_id,
+                active = status.active,
+                "sent now playing status"
+            );
+        }
         RemoteCommand::Input { action } => {
             if !crate::config::load_settings().enable_remote_input {
                 return Err(anyhow!("remote input is disabled in bridge.toml"));
@@ -1152,6 +1200,214 @@ pub async fn request_screenshot(client: &IpcClient, peer: &str, out_path: &Path)
         "saved remote screenshot"
     );
     Ok(total)
+}
+
+/// Collect what is currently playing on this PC/laptop (Windows SMTC or Linux MPRIS `playerctl`).
+pub fn collect_now_playing() -> NowPlaying {
+    if cfg!(test) {
+        return NowPlaying::default();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        collect_now_playing_windows().unwrap_or_default()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        collect_now_playing_linux().unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        NowPlaying::default()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn collect_now_playing_windows() -> Result<NowPlaying> {
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    };
+    use windows::Storage::Streams::{Buffer, InputStreamOptions};
+
+    let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.join()?;
+    let session = match mgr.GetCurrentSession() {
+        Ok(s) => s,
+        Err(_) => return Ok(NowPlaying::default()),
+    };
+
+    let playback = session.GetPlaybackInfo()?;
+    let status = playback.PlaybackStatus()?;
+    let playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    let paused = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused;
+    if !playing && !paused {
+        return Ok(NowPlaying::default());
+    }
+
+    let props = session.TryGetMediaPropertiesAsync()?.join()?;
+    let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
+    let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+    let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+
+    let raw_app = session
+        .SourceAppUserModelId()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let app = raw_app
+        .split('!')
+        .next()
+        .unwrap_or(&raw_app)
+        .rsplit('\\')
+        .next()
+        .unwrap_or(&raw_app)
+        .trim_end_matches(".exe")
+        .to_string();
+
+    let (position_ms, duration_ms) = session
+        .GetTimelineProperties()
+        .map(|t| {
+            let pos = (t.Position().map(|d| d.Duration).unwrap_or(0).max(0) / 10_000) as u64;
+            let end = (t.EndTime().map(|d| d.Duration).unwrap_or(0).max(0) / 10_000) as u64;
+            (pos, end)
+        })
+        .unwrap_or((0, 0));
+
+    let artwork_b64 = props
+        .Thumbnail()
+        .ok()
+        .and_then(|thumb_ref| {
+            let stream = thumb_ref.OpenReadAsync().ok()?.join().ok()?;
+            let size = stream.Size().ok()?.min(2 * 1024 * 1024) as u32;
+            if size == 0 {
+                return None;
+            }
+            let buf = Buffer::Create(size).ok()?;
+            let filled = stream
+                .ReadAsync(&buf, size, InputStreamOptions::ReadAhead)
+                .ok()?
+                .join()
+                .ok()?;
+            let len = filled.Length().ok()? as usize;
+            if len == 0 {
+                return None;
+            }
+            let reader = windows::Storage::Streams::DataReader::FromBuffer(&filled).ok()?;
+            let mut raw = vec![0u8; len];
+            reader.ReadBytes(&mut raw).ok()?;
+            encode_art_jpeg_b64(&raw)
+        })
+        .unwrap_or_default();
+
+    Ok(NowPlaying {
+        active: !title.is_empty() || !artist.is_empty(),
+        playing,
+        title,
+        artist,
+        album,
+        app,
+        position_ms,
+        duration_ms,
+        artwork_b64,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn collect_now_playing_linux() -> Result<NowPlaying> {
+    let status_out = std::process::Command::new("playerctl")
+        .arg("status")
+        .output()?;
+    if !status_out.status.success() {
+        return Ok(NowPlaying::default());
+    }
+    let st = String::from_utf8_lossy(&status_out.stdout).trim().to_string();
+    let playing = st.eq_ignore_ascii_case("playing");
+    let paused = st.eq_ignore_ascii_case("paused");
+    if !playing && !paused {
+        return Ok(NowPlaying::default());
+    }
+    let meta_out = std::process::Command::new("playerctl")
+        .args([
+            "metadata",
+            "--format",
+            "{{title}}\t{{artist}}\t{{album}}\t{{playerName}}\t{{mpris:length}}\t{{position}}\t{{mpris:artUrl}}",
+        ])
+        .output()?;
+    if !meta_out.status.success() {
+        return Ok(NowPlaying::default());
+    }
+    let line = String::from_utf8_lossy(&meta_out.stdout);
+    let cols: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
+    let title = cols.first().copied().unwrap_or("").trim().to_string();
+    let artist = cols.get(1).copied().unwrap_or("").trim().to_string();
+    let album = cols.get(2).copied().unwrap_or("").trim().to_string();
+    let app = cols.get(3).copied().unwrap_or("").trim().to_string();
+    let duration_ms = cols
+        .get(4)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|us| us / 1000)
+        .unwrap_or(0);
+    let position_ms = cols
+        .get(5)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|us| us / 1000)
+        .unwrap_or(0);
+    let art_url = cols.get(6).copied().unwrap_or("").trim();
+    let artwork_b64 = art_url
+        .strip_prefix("file://")
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|raw| encode_art_jpeg_b64(&raw))
+        .unwrap_or_default();
+
+    Ok(NowPlaying {
+        active: !title.is_empty() || !artist.is_empty(),
+        playing,
+        title,
+        artist,
+        album,
+        app,
+        position_ms,
+        duration_ms,
+        artwork_b64,
+    })
+}
+
+fn encode_art_jpeg_b64(raw: &[u8]) -> Option<String> {
+    let img = image::load_from_memory(raw).ok()?.thumbnail(160, 160);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 78)
+        .encode_image(&img.to_rgb8())
+        .ok()?;
+    Some(STANDARD.encode(&jpeg))
+}
+
+/// Request live Now Playing media metadata from `peer`.
+pub async fn request_now_playing(client: &IpcClient, peer: &str) -> Result<NowPlaying> {
+    let request_id = new_request_id();
+    let reply_channel = reply_channel_for(&request_id);
+    let req_bytes = serde_json::to_vec(&RemoteCommand::MediaStatusRequest {
+        request_id,
+        reply_channel: reply_channel.clone(),
+    })?;
+    let ac = client.clone();
+    let ch = reply_channel.clone();
+    let accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.send_message(peer, CHANNEL_REMOTE, req_bytes).await?;
+
+    let (_notice, mut ws) = tokio::time::timeout(Duration::from_secs(8), accept_task)
+        .await
+        .context("timed out waiting for now playing status")???;
+    let mut buf = Vec::new();
+    while let Some(frame) = ws.next().await {
+        match frame? {
+            WsMessage::Binary(b) => buf.extend_from_slice(&b),
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    if buf.is_empty() {
+        return Ok(NowPlaying::default());
+    }
+    Ok(serde_json::from_slice(&buf)?)
 }
 
 /// The focused (or first) monitor in the answer of `hyprctl monitors -j`.

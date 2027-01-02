@@ -46,6 +46,12 @@ pub enum PhotoCommand {
         /// How many of the newest photos to leave out, for loading the next page.
         #[serde(default)]
         offset: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        album: Option<String>,
+    },
+    Albums {
+        request_id: String,
+        reply_channel: String,
     },
     Pull {
         request_id: String,
@@ -81,6 +87,14 @@ pub struct PhotoEntry {
     pub id: Option<String>,
     pub size: u64,
     pub modified_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhotoAlbum {
+    pub name: String,
+    pub count: usize,
 }
 
 pub fn is_photo_filename(name: &str) -> bool {
@@ -212,10 +226,19 @@ pub async fn handle_photo_message(
             reply_channel,
             limit,
             offset,
+            album,
         } => {
             let cap = limit.clamp(1, 200);
             let mut entries = Vec::new();
             for (dir, id) in photo_dirs() {
+                let folder_name = if id == Some(BACKUP_ID) { "KoyukiBackup" } else { "Pictures" };
+                if let Some(ref want) = album
+                    && !want.is_empty()
+                    && !want.eq_ignore_ascii_case("All")
+                    && !want.eq_ignore_ascii_case(folder_name)
+                {
+                    continue;
+                }
                 let Ok(mut rd) = fs::read_dir(&dir).await else { continue };
                 while let Ok(Some(item)) = rd.next_entry().await {
                     let name = item.file_name().to_string_lossy().to_string();
@@ -237,6 +260,7 @@ pub async fn handle_photo_message(
                         id: id.map(str::to_string),
                         size: meta.len(),
                         modified_unix,
+                        album: Some(folder_name.to_string()),
                     });
                 }
             }
@@ -253,6 +277,37 @@ pub async fn handle_photo_message(
                 count = entries.len(),
                 "listed photos for peer"
             );
+        }
+        PhotoCommand::Albums {
+            request_id,
+            reply_channel,
+        } => {
+            let mut albums = Vec::new();
+            for (dir, id) in photo_dirs() {
+                let folder_name = if id == Some(BACKUP_ID) { "KoyukiBackup" } else { "Pictures" };
+                let mut count = 0usize;
+                if let Ok(mut rd) = fs::read_dir(&dir).await {
+                    while let Ok(Some(item)) = rd.next_entry().await {
+                        let name = item.file_name().to_string_lossy().to_string();
+                        if is_photo_filename(&name)
+                            && item.metadata().await.is_ok_and(|m| m.is_file())
+                        {
+                            count += 1;
+                        }
+                    }
+                }
+                if count > 0 {
+                    albums.push(PhotoAlbum {
+                        name: folder_name.to_string(),
+                        count,
+                    });
+                }
+            }
+            let body = serde_json::to_vec(&albums)?;
+            let mut ws = client.open_stream(from_node_id, &reply_channel, &[]).await?;
+            ws.send(WsMessage::Binary(body.into())).await?;
+            let _ = ws.close(None).await;
+            info!(to = %from_name, request_id = %request_id, count = albums.len(), "listed photo albums");
         }
         PhotoCommand::Pull {
             request_id,
@@ -473,21 +528,38 @@ enum PhotoListAnswer {
     Refused { error: String },
 }
 
-/// Request a photo list from `peer`, newest first.
+/// Request a photo list from `peer`, newest first, optionally filtered by `album`.
 pub async fn request_photo_list(
     client: &IpcClient,
     peer_node_id: &str,
     limit: usize,
     offset: usize,
+    album: Option<String>,
 ) -> Result<Vec<PhotoEntry>> {
     let (_, mut ws) = request(client, peer_node_id, |request_id, reply_channel| {
-        PhotoCommand::List { request_id, reply_channel, limit, offset }
+        PhotoCommand::List { request_id, reply_channel, limit, offset, album }
     })
     .await?;
     match serde_json::from_slice(&read_answer(&mut ws).await?)? {
         PhotoListAnswer::Photos(photos) => Ok(photos),
         PhotoListAnswer::Refused { error } => Err(anyhow!("{error}")),
     }
+}
+
+/// Request gallery album/folder list from `peer`.
+pub async fn request_photo_albums(
+    client: &IpcClient,
+    peer_node_id: &str,
+) -> Result<Vec<PhotoAlbum>> {
+    let (_, mut ws) = request(client, peer_node_id, |request_id, reply_channel| {
+        PhotoCommand::Albums { request_id, reply_channel }
+    })
+    .await?;
+    let raw = read_answer(&mut ws).await?;
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_slice(&raw)?)
 }
 #[cfg(test)]
 mod tests {

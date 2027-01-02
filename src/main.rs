@@ -360,7 +360,7 @@ async fn main() -> Result<()> {
                         down,
                     }
                 }
-                "scroll" => InputAction::MouseScroll { dy: value.trim().parse()? },
+                "scroll" => InputAction::MouseScroll { dy: value.trim().parse()?, dx: 0 },
                 "type" => InputAction::KeyType { text: value },
                 "combo" => InputAction::KeyCombo { keys: value },
                 other => anyhow::bail!("unknown input kind '{other}'"),
