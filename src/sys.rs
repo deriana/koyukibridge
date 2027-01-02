@@ -23,6 +23,14 @@ pub enum PowerAction {
     Unlock,
     Sleep,
     Reboot,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WolTarget {
+    pub mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broadcast: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +75,67 @@ pub struct BridgeCaps {
     pub features: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wol_targets: Vec<WolTarget>,
+}
+
+/// Detect local active physical network adapter MAC addresses for Wake-on-LAN.
+pub fn detect_wol_targets() -> Vec<WolTarget> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    static CACHED: std::sync::OnceLock<Vec<WolTarget>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut out = Vec::new();
+            #[cfg(target_os = "windows")]
+            {
+                let script = "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | \
+                    Where-Object { $_.MacAddress -and $_.MacAddress -ne '00-00-00-00-00-00' } | \
+                    ForEach-Object { $_.MacAddress }";
+                if let Ok(res) = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                    .output()
+                    && res.status.success()
+                {
+                    let txt = String::from_utf8_lossy(&res.stdout);
+                    for line in txt.lines() {
+                        let mac = line.trim().replace('-', ":").to_ascii_uppercase();
+                        if build_wol_packet(&mac).is_ok() && !out.iter().any(|t: &WolTarget| t.mac == mac) {
+                            out.push(WolTarget {
+                                mac,
+                                broadcast: Some("255.255.255.255".into()),
+                            });
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+                    for entry in rd.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name == "lo" || name.starts_with("docker") || name.starts_with("br-") || name.starts_with("veth") || name.starts_with("virbr") {
+                            continue;
+                        }
+                        if let Ok(raw) = std::fs::read_to_string(entry.path().join("address")) {
+                            let mac = raw.trim().to_ascii_uppercase();
+                            if mac != "00:00:00:00:00:00"
+                                && build_wol_packet(&mac).is_ok()
+                                && !out.iter().any(|t: &WolTarget| t.mac == mac)
+                            {
+                                out.push(WolTarget {
+                                    mac,
+                                    broadcast: Some("255.255.255.255".into()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .clone()
 }
 
 pub fn detect_device_kind() -> String {
@@ -132,6 +201,11 @@ pub fn local_caps() -> BridgeCaps {
         "remote_input",
         "wallpaper",
         "power_lock",
+        "power_sleep",
+        "power_reboot",
+        "power_shutdown",
+        "wol",
+        "device_chat",
         "app_launch",
         "app_notify",
         "app_ring",
@@ -154,6 +228,7 @@ pub fn local_caps() -> BridgeCaps {
         can_unlock,
         features: features.into_iter().map(String::from).collect(),
         device_kind: Some(detect_device_kind()),
+        wol_targets: detect_wol_targets(),
     }
 }
 
@@ -232,7 +307,8 @@ pub fn execute_power_action(action: PowerAction) -> Result<()> {
             ));
         }
         PowerAction::Sleep => ("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"]),
-        PowerAction::Reboot => ("shutdown", &["/r", "/t", "5"]),
+        PowerAction::Reboot => ("shutdown", &["/r", "/t", "3"]),
+        PowerAction::Shutdown => ("shutdown", &["/s", "/t", "3"]),
     };
 
     #[cfg(target_os = "linux")]
@@ -241,6 +317,7 @@ pub fn execute_power_action(action: PowerAction) -> Result<()> {
         PowerAction::Unlock => ("loginctl", &["unlock-session"]),
         PowerAction::Sleep => ("systemctl", &["suspend"]),
         PowerAction::Reboot => ("systemctl", &["reboot"]),
+        PowerAction::Shutdown => ("systemctl", &["poweroff"]),
     };
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -568,7 +645,10 @@ pub async fn handle_sys_message(
                 action = ?action,
                 "executing allowlisted power action"
             );
-            if matches!(action, PowerAction::Sleep | PowerAction::Reboot) {
+            if matches!(
+                action,
+                PowerAction::Sleep | PowerAction::Reboot | PowerAction::Shutdown
+            ) {
                 // The connection goes down with the device, so let the answer out first.
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(1)).await;

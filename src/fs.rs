@@ -82,6 +82,26 @@ pub struct DropMeta {
     /// The sender waits for a receipt once the last byte is out.
     #[serde(default)]
     pub confirm: bool,
+    /// Optional relative subfolder inside `KoyukiDrop` when sending a folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+/// Sanitize a relative subfolder path so it stays strictly inside `drop_dir`.
+pub fn sanitize_folder_rel(raw: &str) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for seg in raw.replace('\\', "/").split('/') {
+        let cleaned: String = seg
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            continue;
+        }
+        out.push(trimmed);
+    }
+    if out.as_os_str().is_empty() { None } else { Some(out) }
 }
 
 /// Default folder for incoming Koyuki Drop files.
@@ -246,11 +266,15 @@ async fn store_drop(
     ws: &mut IpcWsStream,
     drop_dir: &Path,
 ) -> Result<PathBuf> {
-    fs::create_dir_all(drop_dir)
+    let target_dir = match meta.folder.as_deref().and_then(sanitize_folder_rel) {
+        Some(rel) => drop_dir.join(rel),
+        None => drop_dir.to_path_buf(),
+    };
+    fs::create_dir_all(&target_dir)
         .await
-        .with_context(|| format!("failed to create drop dir {}", drop_dir.display()))?;
+        .with_context(|| format!("failed to create drop dir {}", target_dir.display()))?;
     let safe_name = sanitize_filename(&meta.name);
-    let part = drop_dir.join(part_name(&safe_name, meta));
+    let part = target_dir.join(part_name(&safe_name, meta));
     let existing = fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
     let resume_offset = if meta.modified_ms > 0 && existing < meta.size {
         existing
@@ -274,7 +298,7 @@ async fn store_drop(
     // On failure the partial file stays, so sending the same file again continues from there.
     let total = receive_bytes(ws, file, resume_offset, meta).await?;
 
-    let dest = unique_dest_path(drop_dir, &safe_name);
+    let dest = unique_dest_path(&target_dir, &safe_name);
     fs::rename(&part, &dest)
         .await
         .with_context(|| format!("failed to finalize drop file {}", dest.display()))?;
@@ -366,12 +390,13 @@ async fn wait_receipt(ws: &mut IpcWsStream, mut line: Vec<u8>) -> Result<()> {
     }
 }
 
-/// Send a file on `channel`. Returns `None` when the peer skips it because it has it already.
-pub(crate) async fn send_file(
+/// Send a file on `channel`, optionally preserving a relative subfolder inside `KoyukiDrop`.
+pub(crate) async fn send_file_in_folder(
     client: &IpcClient,
     peer: &str,
     channel: &str,
     file_path: &Path,
+    folder: Option<String>,
 ) -> Result<Option<u64>> {
     use tokio::io::AsyncSeekExt;
     let mut file = File::open(file_path)
@@ -393,6 +418,7 @@ pub(crate) async fn send_file(
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
         confirm: true,
+        folder,
     })?;
 
     let (mut ws, raw) = open_accepted(client, peer, channel, &meta).await?;
@@ -434,9 +460,33 @@ pub(crate) async fn send_file(
     Ok(Some(sent))
 }
 
+/// Send a file on `channel` without a subfolder.
+pub(crate) async fn send_file(
+    client: &IpcClient,
+    peer: &str,
+    channel: &str,
+    file_path: &Path,
+) -> Result<Option<u64>> {
+    send_file_in_folder(client, peer, channel, file_path, None).await
+}
+
 /// Send a local file to `peer` over `koyuki.fs` ByteStream (supports resume & progress logs).
 pub async fn send_drop_file(client: &IpcClient, peer: &str, file_path: &Path) -> Result<u64> {
-    Ok(send_file(client, peer, CHANNEL_FS, file_path).await?.unwrap_or(0))
+    Ok(send_file_in_folder(client, peer, CHANNEL_FS, file_path, None)
+        .await?
+        .unwrap_or(0))
+}
+
+/// Send a local file preserving a relative subfolder inside the peer's drop directory.
+pub async fn send_drop_file_in_folder(
+    client: &IpcClient,
+    peer: &str,
+    file_path: &Path,
+    folder: Option<String>,
+) -> Result<u64> {
+    Ok(send_file_in_folder(client, peer, CHANNEL_FS, file_path, folder)
+        .await?
+        .unwrap_or(0))
 }
 /// Recursively collect files inside a folder (for multi-drop / folder transfer).
 pub fn collect_drop_files(path: &Path) -> Result<Vec<PathBuf>> {
@@ -781,7 +831,7 @@ mod tests {
 
     #[test]
     fn partial_files_belong_to_one_version_of_a_file() {
-        let meta = |size, modified_ms| DropMeta { name: "a.txt".into(), size, modified_ms, confirm: true };
+        let meta = |size, modified_ms| DropMeta { name: "a.txt".into(), size, modified_ms, confirm: true, folder: None };
         assert_ne!(part_name("a.txt", &meta(10, 1)), part_name("a.txt", &meta(10, 2)));
         assert_ne!(part_name("a.txt", &meta(10, 1)), part_name("a.txt", &meta(11, 1)));
         assert_eq!(part_name("a.txt", &meta(10, 0)), "a.txt.part");

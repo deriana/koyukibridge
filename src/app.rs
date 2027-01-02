@@ -96,6 +96,12 @@ pub enum AppCommand {
     DeckSync {
         pages_json: String,
     },
+    ChatNote {
+        id: String,
+        text: String,
+        #[serde(default)]
+        ts_ms: u64,
+    },
     PhoneMirrorStart {
         stream_channel: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +122,16 @@ pub enum AppCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub id: String,
+    pub peer_node_id: String,
+    pub peer_name: String,
+    pub text: String,
+    pub ts_ms: u64,
+    pub outgoing: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -630,6 +646,21 @@ pub async fn handle_app_message(
             let _ = save_deck_pages_json(&pages_json);
             info!(from = %from_name, "saved synced deck pages");
         }
+        AppCommand::ChatNote { id, text, ts_ms } => {
+            let ts = if ts_ms == 0 { crate::clip::now_ms() } else { ts_ms };
+            let clean = text.chars().take(2000).collect::<String>();
+            if !clean.trim().is_empty() {
+                record_chat_message(ChatMessage {
+                    id,
+                    peer_node_id: from_node_id.to_string(),
+                    peer_name: from_name.to_string(),
+                    text: clean.clone(),
+                    ts_ms: ts,
+                    outgoing: false,
+                });
+                notify_local(&format!("Chat · {from_name}"), &clean);
+            }
+        }
     }
     Ok(())
 }
@@ -766,6 +797,51 @@ pub fn save_deck_pages_json(raw: &str) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, raw)?;
+    Ok(())
+}
+
+fn chat_store_path() -> PathBuf {
+    koyuki_core::KoyukiPaths::detect()
+        .map(|p| p.root.join("bridge-chat.json"))
+        .unwrap_or_else(|_| PathBuf::from("bridge-chat.json"))
+}
+
+pub fn load_chat_messages(limit: usize) -> Vec<ChatMessage> {
+    let mut items = std::fs::read_to_string(chat_store_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<ChatMessage>>(&s).ok())
+        .unwrap_or_default();
+    items.sort_by_key(|m| m.ts_ms);
+    if items.len() > limit {
+        items.split_off(items.len() - limit)
+    } else {
+        items
+    }
+}
+
+pub fn record_chat_message(msg: ChatMessage) {
+    let mut items = load_chat_messages(200);
+    if items.iter().any(|m| m.id == msg.id) {
+        return;
+    }
+    items.push(msg);
+    if items.len() > 200 {
+        items = items.split_off(items.len() - 200);
+    }
+    let path = chat_store_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(&items) {
+        let _ = std::fs::write(path, raw);
+    }
+}
+
+pub fn clear_chat_messages() -> Result<()> {
+    let path = chat_store_path();
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
     Ok(())
 }
 

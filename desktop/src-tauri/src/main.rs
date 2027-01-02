@@ -4,8 +4,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use koyuki_ipc::PeerView;
 use koyukibridge::app::{
-    PhoneAppEntry, PhoneControlStatus, default_deck_pages_json, load_deck_pages_json,
-    save_deck_pages_json,
+    ChatMessage, PhoneAppEntry, PhoneControlStatus, clear_chat_messages, default_deck_pages_json,
+    load_chat_messages, load_deck_pages_json, save_deck_pages_json,
 };
 use koyukibridge::clip::{
     ClipHistoryEntry, clear_history_at, default_history_path, delete_history_item_at, load_history,
@@ -202,12 +202,33 @@ async fn send_power(peer: String, action: String) -> Result<(), String> {
     let parsed = match action.as_str() {
         "lock" => PowerAction::Lock,
         "unlock" => PowerAction::Unlock,
+        "sleep" => PowerAction::Sleep,
+        "reboot" => PowerAction::Reboot,
+        "shutdown" => PowerAction::Shutdown,
         other => return Err(format!("unsupported UI action: {other}")),
     };
     let client = build_ipc_client().map_err(err_str)?;
     koyukibridge::send_power_checked(&client, &peer, parsed)
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+fn list_chat_messages(limit: usize) -> Vec<ChatMessage> {
+    load_chat_messages(limit)
+}
+
+#[tauri::command]
+async fn send_chat_note(peer: String, text: String) -> Result<ChatMessage, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::send_chat_note_checked(&client, &peer, &text)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+fn clear_chat() -> Result<(), String> {
+    clear_chat_messages().map_err(err_str)
 }
 
 #[tauri::command]
@@ -782,6 +803,9 @@ fn main() {
             take_screenshot,
             send_media,
             send_power,
+            list_chat_messages,
+            send_chat_note,
+            clear_chat,
             open_url,
             list_apps,
             list_phone_apps,

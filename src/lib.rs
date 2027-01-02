@@ -16,8 +16,9 @@ pub mod term;
 
 use anyhow::Result;
 use app::{
-    AppCommand, CHANNEL_APP, PhoneAppEntry, PhoneControlStatus, handle_app_message,
-    request_app_list, request_phone_apps, request_phone_control_status, validate_http_url,
+    AppCommand, CHANNEL_APP, ChatMessage, PhoneAppEntry, PhoneControlStatus, handle_app_message,
+    record_chat_message, request_app_list, request_phone_apps, request_phone_control_status,
+    validate_http_url,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -25,7 +26,7 @@ use clip::{CHANNEL_CLIP, LoopGuard, apply_incoming_clip, parse_incoming_clip, ru
 use confirm::send_confirmed;
 use fs::{
     CHANNEL_FS, FsCommand, FsEntry, collect_drop_files, handle_fs_message,
-    receive_drop_stream, request_fs_list, request_fs_pull, send_drop_file,
+    receive_drop_stream, request_fs_list, request_fs_pull, send_drop_file_in_folder,
 };
 use ipc::{Backoff, build_ipc_client};
 use koyuki_ipc::{IpcClient, IpcEvent};
@@ -204,13 +205,31 @@ pub async fn run_standalone_daemon(drop_dir: PathBuf, no_clip: bool) -> Result<(
 pub async fn drop_file_checked(client: &IpcClient, peer: &str, path: &Path) -> Result<(usize, u64)> {
     let target = ensure_peer_online(client, peer).await?;
     let files = collect_drop_files(path)?;
+    let root_folder = if path.is_dir() {
+        path.file_name().and_then(|n| n.to_str()).map(str::to_string)
+    } else {
+        None
+    };
     let mut total = 0u64;
     for (i, f) in files.iter().enumerate() {
         if i > 0 {
             // Give the peer's sequential accept_stream(koyuki.fs) loop a moment to re-register.
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
-        total += send_drop_file(client, &target.record.node_id, f).await?;
+        let folder = root_folder.as_ref().map(|root| {
+            let rel_parent = f
+                .strip_prefix(path)
+                .ok()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if rel_parent.is_empty() {
+                root.clone()
+            } else {
+                format!("{root}/{rel_parent}")
+            }
+        });
+        total += send_drop_file_in_folder(client, &target.record.node_id, f, folder).await?;
     }
     Ok((files.len(), total))
 }
@@ -372,6 +391,36 @@ pub async fn send_deck_sync_checked(
         pages_json: pages_json.to_string(),
     };
     send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await
+}
+
+pub async fn send_chat_note_checked(
+    client: &IpcClient,
+    peer: &str,
+    text: &str,
+) -> Result<ChatMessage> {
+    let target = ensure_peer_online(client, peer).await?;
+    let ts_ms = clip::now_ms();
+    let id = format!("chat-{}-{ts_ms}", std::process::id());
+    let clean: String = text.trim().chars().take(2000).collect();
+    if clean.is_empty() {
+        anyhow::bail!("chat message cannot be empty");
+    }
+    let command = AppCommand::ChatNote {
+        id: id.clone(),
+        text: clean.clone(),
+        ts_ms,
+    };
+    send_confirmed(client, &target.record.node_id, CHANNEL_APP, &command).await?;
+    let saved = ChatMessage {
+        id,
+        peer_node_id: target.record.node_id,
+        peer_name: target.record.name,
+        text: clean,
+        ts_ms,
+        outgoing: true,
+    };
+    record_chat_message(saved.clone());
+    Ok(saved)
 }
 
 pub async fn send_phone_mirror_start_checked(
@@ -975,8 +1024,9 @@ mod tests {
         let sent = drop_file_checked(&sender.client, "drop-receiver", &root.join("out")).await.unwrap();
         // The sender only returns once the peer has saved everything, so no waiting here.
         assert_eq!(sent, (3, 700_004));
-        assert_eq!(names(&drop_dir), ["big.bin", "empty.txt", "note.txt"]);
-        assert_eq!(std::fs::read(drop_dir.join("big.bin")).unwrap(), big);
+        assert_eq!(names(&drop_dir), ["out"]);
+        assert_eq!(names(&drop_dir.join("out")), ["big.bin", "empty.txt", "note.txt"]);
+        assert_eq!(std::fs::read(drop_dir.join("out/big.bin")).unwrap(), big);
 
         send_notify_checked(&sender.client, "drop-receiver", "t", "b").await.unwrap();
         let refused = send_launch_checked(&sender.client, "drop-receiver", "no-such-app").await;
@@ -1008,6 +1058,7 @@ mod tests {
             size: data.len() as u64,
             modified_ms,
             confirm: false,
+            folder: None,
         })
         .unwrap();
         let mut ws = sender.client.open_stream("cut-receiver", CHANNEL_FS, &meta).await.unwrap();
@@ -1021,7 +1072,7 @@ mod tests {
         assert!(left[0].ends_with(".part"), "a cut off file must stay partial: {left:?}");
         assert_eq!(std::fs::metadata(drop_dir.join(&left[0])).unwrap().len(), 100_000);
 
-        send_drop_file(&sender.client, "cut-receiver", &file).await.unwrap();
+        fs::send_drop_file(&sender.client, "cut-receiver", &file).await.unwrap();
         assert_eq!(names(&drop_dir), ["video.bin"]);
         assert_eq!(std::fs::read(drop_dir.join("video.bin")).unwrap(), data);
 
