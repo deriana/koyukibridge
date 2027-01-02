@@ -56,19 +56,19 @@ export function Files({ ctx }: { ctx: Ctx }) {
   };
   const remove = async (entry: FsEntry) => {
     const what = entry.is_dir ? `the folder "${entry.name}" and everything in it` : `"${entry.name}"`;
-    const ok = await confirm(`Delete ${what} from ${peer}? This cannot be undone.`, { title: "Delete from peer", kind: "warning", okLabel: "Delete" });
+    const ok = await confirm(`Delete ${what} from ${peer}? This cannot be undone.`, { title: "Delete file", kind: "warning", okLabel: "Delete" });
     if (ok) await change("fs_rm", { path: inside(entry.name) }, `Deleting ${entry.name} on ${peer}`);
   };
   const pull = async (entry: FsEntry) => {
     const outPath = await save({ defaultPath: entry.name });
     if (!outPath) return;
     const job = () => invoke<number>("pull_fs", { peer, remotePath: inside(entry.name), outPath });
-    if (await ctx.track(entry.name, "down", job)) ctx.notify("ok", `Pulled ${entry.name}`);
+    if (await ctx.track(entry.name, "down", job)) ctx.notify("ok", `Saved ${entry.name}`);
   };
 
   return (
     <>
-      <PageHead title="Files & Drop" sub={`Home directory only · ${peerLine(ctx)}`}>
+      <PageHead title="Files" sub={`${ctx.isPhone ? "Shared folders on the phone" : "Home folder"} · ${peerLine(ctx)}`}>
         <Btn icon="arrow_upward" disabled={!online || !parts.length} onClick={() => setPath(parts.slice(0, -1).join("/"))}>
           Up
         </Btn>
@@ -79,7 +79,7 @@ export function Files({ ctx }: { ctx: Ctx }) {
           Send folder
         </Btn>
         <Btn icon="upload_file" look="primary" disabled={!online} onClick={ctx.pickAndSend}>
-          Drop file
+          Send file
         </Btn>
       </PageHead>
 
@@ -90,12 +90,12 @@ export function Files({ ctx }: { ctx: Ctx }) {
           <section className="card" style={{ padding: 12 }}>
             <div className="between" style={{ flexWrap: "wrap" }}>
               <nav aria-label="Folder path" className="row tight">
-                {["~", ...parts].map((part, i) => (
+                {[ctx.isPhone ? "Phone" : "Home", ...parts].map((part, i) => (
                   <span className="row tight" key={i}>
                     {i > 0 && <span className="sub">/</span>}
                     <button
                       type="button"
-                      className={`crumb mono ${i === parts.length ? "here" : ""}`}
+                      className={`crumb ${i === parts.length ? "here" : ""}`}
                       aria-current={i === parts.length ? "location" : undefined}
                       onClick={() => setPath(parts.slice(0, i).join("/"))}
                     >
@@ -104,7 +104,7 @@ export function Files({ ctx }: { ctx: Ctx }) {
                   </span>
                 ))}
               </nav>
-              <form className="row nowrap" onSubmit={createFolder}>
+              <form className="row nowrap" hidden={ctx.isPhone && !parts.length} onSubmit={createFolder}>
                 <input
                   className="field sm"
                   aria-label="New folder name"
@@ -150,22 +150,23 @@ export function Files({ ctx }: { ctx: Ctx }) {
                           ) : entry.is_dir ? (
                             <button type="button" className="file" title={entry.name} onClick={() => setPath(inside(entry.name))}>
                               <Icon name="folder" className="accent" />
-                              <span className="mono truncate">{entry.name}/</span>
+                              <span className="truncate">{entry.name}</span>
                             </button>
                           ) : (
                             <div className="file" title={entry.name}>
                               <Icon name="description" className="sub" />
-                              <span className="mono truncate">{entry.name}</span>
+                              <span className="truncate">{entry.name}</span>
                             </div>
                           )}
                         </td>
-                        <td className="mono sub nowrap">{entry.is_dir ? "dir" : formatBytes(entry.size)}</td>
-                        <td className="when sub nowrap">{formatTime(entry.modified_unix * 1000)}</td>
+                        <td className="mono sub nowrap">{entry.is_dir ? "Folder" : formatBytes(entry.size)}</td>
+                        <td className="when sub nowrap">{entry.modified_unix ? formatTime(entry.modified_unix * 1000) : ""}</td>
                         <td className="end">
-                          <div className="row tight nowrap">
+                          {/* The folders at the top of a phone are only shared by it. */}
+                          <div className="row tight nowrap" hidden={ctx.isPhone && !parts.length}>
                             {!entry.is_dir && (
                               <Btn look="sm link" onClick={() => pull(entry)}>
-                                Pull
+                                Save
                               </Btn>
                             )}
                             <Btn look="sm" onClick={() => setRenaming({ from: entry.name, to: entry.name })}>
@@ -181,19 +182,24 @@ export function Files({ ctx }: { ctx: Ctx }) {
                   </tbody>
                 </table>
               ) : (
-                <Status load={list} what="this folder" empty="This folder is empty." />
+                <div style={{ padding: 16 }}>
+                  <Status load={list} what="this folder" empty="This folder is empty." />
+                  {list.error && ctx.isPhone && !parts.length && (
+                    <p className="sub">Browsing the phone needs the newest Koyuki Lynk on it. Sending files works either way.</p>
+                  )}
+                </div>
               )}
             </section>
 
             <section className="card">
-              <h2>Koyuki Drop</h2>
+              <h2>Send</h2>
               <button type="button" className={`dropzone ${over ? "over" : ""}`} onClick={ctx.pickAndSend}>
                 <Icon name="cloud_upload" size={24} className="accent" />
                 <span>{over ? `Drop to send to ${peer}` : "Drop files or folders here"}</span>
-                <span className="sub">Saved in the peer's drop folder. Interrupted files resume when sent again.</span>
+                <span className="sub">Saved in its KoyukiDrop folder. An interrupted file continues when sent again.</span>
               </button>
-              <span className="sub">Transfers in this session</span>
-              {ctx.transfers.length === 0 && <div className="empty">Nothing sent or pulled yet.</div>}
+              <span className="sub">Recent transfers</span>
+              {ctx.transfers.length === 0 && <div className="empty">Nothing sent or saved yet.</div>}
               {ctx.transfers.map((t) => (
                 <div className="tile" key={t.id}>
                   <div className="between">
@@ -208,7 +214,7 @@ export function Files({ ctx }: { ctx: Ctx }) {
                       </span>
                     </div>
                     <span className={`sub nowrap ${t.state === "failed" ? "t-err" : t.state === "done" ? "t-ok" : "t-info"}`}>
-                      {t.state === "failed" ? "Failed" : t.state === "done" ? "Completed" : t.direction === "up" ? "Sending..." : "Pulling..."}
+                      {t.state === "failed" ? "Failed" : t.state === "done" ? "Completed" : t.direction === "up" ? "Sending..." : "Saving..."}
                     </span>
                   </div>
                   {t.detail && <span className="sub">{t.detail}</span>}
@@ -241,7 +247,7 @@ export function Clipboard({ ctx }: { ctx: Ctx }) {
 
   return (
     <>
-      <PageHead title="Clipboard & OTP" sub="Recent entries in history.json on this device · 50 at most, pinned ones stay on top">
+      <PageHead title="Clipboard" sub="The last 50 things copied on your devices. Pinned ones stay on top.">
         <Btn icon="refresh" onClick={history.reload}>
           Refresh
         </Btn>
@@ -254,9 +260,9 @@ export function Clipboard({ ctx }: { ctx: Ctx }) {
         <section className="card switches">
           {(
             [
-              ["enable_clipboard", "Clipboard sync", "Text across online peers"],
-              ["enable_clipboard_images", "Clipboard images", "PNG up to 2 MiB"],
-              ["auto_otp", "Auto-OTP", "Copies 4-8 digit codes"],
+              ["enable_clipboard", "Clipboard sync", "Text on all your devices"],
+              ["enable_clipboard_images", "Clipboard images", "Pictures up to 2 MB"],
+              ["auto_otp", "Copy login codes", "Only the code from a message"],
             ] as const
           ).map(([key, label, text]) => (
             <div className="between" key={key}>
@@ -272,7 +278,7 @@ export function Clipboard({ ctx }: { ctx: Ctx }) {
 
       {!history.data?.length && (
         <section className="card">
-          <Status load={history} what="clipboard history" empty="Nothing here yet. Copy some text, or receive a code from a peer." />
+          <Status load={history} what="clipboard history" empty="Nothing here yet. Copy some text, or receive a code from your phone." />
         </section>
       )}
       {history.data?.map((entry) => {
@@ -281,8 +287,8 @@ export function Clipboard({ ctx }: { ctx: Ctx }) {
           <article className={`card ${entry.is_otp ? "marked" : ""}`} key={`${entry.ts_ms}-${entry.text.slice(0, 40)}`}>
             <div className="between" style={{ flexWrap: "wrap" }}>
               <div className="row">
-                {entry.is_otp && <span className="badge outline">OTP DETECTED</span>}
-                {entry.pinned && <span className="badge soft">PINNED</span>}
+                {entry.is_otp && <span className="badge outline">Code</span>}
+                {entry.pinned && <span className="badge soft">Pinned</span>}
                 <span className="sub">{`${entry.source} · ${formatTime(entry.ts_ms)}`}</span>
               </div>
               <div className="row tight">
@@ -340,7 +346,7 @@ export function Screen({ ctx }: { ctx: Ctx }) {
 
   return (
     <>
-      <PageHead title="Remote Screen" sub={`Capture live screenshots of this PC or laptop · ${peerLine(ctx)}`}>
+      <PageHead title="Screen" sub={`A picture of its screen · ${peerLine(ctx)}`}>
         {shot && (
           <>
             <Btn icon="content_copy" onClick={() => void copyShot()}>
@@ -361,7 +367,7 @@ export function Screen({ ctx }: { ctx: Ctx }) {
       ) : (
         <section className="card">
           <div className="between">
-            <h2>Live screenshot</h2>
+            <h2>Screenshot</h2>
             {shot && <span className="sub">{[`Captured ${formatTime(shot.at)}`, size].filter(Boolean).join(" · ")}</span>}
           </div>
           <div className="shot">

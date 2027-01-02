@@ -64,10 +64,12 @@ export function Deck({ ctx }: { ctx: Ctx }) {
   const resetDefaults = async () => {
     try {
       const peerArg = ctx.isPhone && ctx.online ? ctx.name : null;
-      const raw = await invoke<string>("reset_deck_pages", { peer: peerArg });
-      setPages(JSON.parse(raw) as DeckPage[]);
+      const raw = await invoke<string>("default_deck_pages");
       setPageIdx(0);
-      ctx.notify("ok", peerArg ? `Reset Deck & synced to ${peerArg}` : "Reset Control Deck to defaults");
+      await persist(
+        JSON.parse(raw) as DeckPage[],
+        peerArg ? `Reset Deck & synced to ${peerArg}` : "Reset Control Deck to defaults",
+      );
     } catch (err) {
       ctx.notify("err", String(err));
     }
@@ -142,8 +144,8 @@ export function Deck({ ctx }: { ctx: Ctx }) {
         title="Control Deck"
         sub={
           ctx.isPhone && ctx.online
-            ? `Customize macro tiles shown on ${ctx.name} · changes sync automatically`
-            : "Customize your remote macro deck tiles (saved to bridge-deck.json)"
+            ? `The shortcut buttons on ${ctx.name} · changes sync automatically`
+            : "The shortcut buttons in the phone's Remote tab"
         }
       >
         <Btn icon="restart_alt" onClick={resetDefaults}>
@@ -217,25 +219,38 @@ export function Deck({ ctx }: { ctx: Ctx }) {
                 <select
                   className="field"
                   value={kind}
-                  onChange={(e) => setKind(e.target.value as DeckTile["kind"])}
+                  onChange={(e) => {
+                    setKind(e.target.value as DeckTile["kind"]);
+                    setValue("");
+                  }}
                 >
-                  <option value="combo">Key combo (e.g. super+d, alt+tab)</option>
-                  <option value="media">Media key (play_pause, next, prev, vol_up, vol_down, mute)</option>
-                  <option value="app">Launch PC app alias</option>
-                  <option value="url">Open URL</option>
-                  <option value="lock">Lock PC</option>
+                  <option value="combo">Press keys</option>
+                  <option value="media">Music and volume</option>
+                  <option value="app">Open an app</option>
+                  <option value="url">Open a link</option>
+                  <option value="lock">Lock the PC</option>
                 </select>
-                {kind !== "lock" && (
+                {kind === "media" && (
+                  <select className="field" aria-label="Media action" value={value} onChange={(e) => setValue(e.target.value)}>
+                    <option value="">Choose what it does</option>
+                    <option value="play_pause">Play or pause</option>
+                    <option value="next">Next</option>
+                    <option value="prev">Previous</option>
+                    <option value="stop">Stop</option>
+                    <option value="vol_up">Volume up</option>
+                    <option value="vol_down">Volume down</option>
+                    <option value="mute">Mute</option>
+                  </select>
+                )}
+                {kind !== "lock" && kind !== "media" && (
                   <input
                     className="field mono"
                     placeholder={
                       kind === "combo"
                         ? "super+shift+s"
-                        : kind === "media"
-                          ? "play_pause"
-                          : kind === "url"
-                            ? "https://..."
-                            : "terminal"
+                        : kind === "url"
+                          ? "https://..."
+                          : "App name, e.g. terminal"
                     }
                     value={value}
                     onChange={(e) => setValue(e.target.value)}

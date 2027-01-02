@@ -53,8 +53,13 @@ export function deviceIcon(kind: "phone" | "laptop" | "desktop"): IconName {
   return "desktop_windows";
 }
 
+const PATHS: Record<string, string> = { lan: "same Wi-Fi", direct: "direct", relay: "through a relay" };
+
+/** How a device is reached, in words. */
+export const pathLabel = (path: string) => PATHS[path] ?? path;
+
 export const peerLine = (ctx: Ctx) =>
-  ctx.peer ? `${ctx.name} · ${ctx.peer.presence.state}${ctx.online ? ` · ${ctx.peer.presence.path}` : ""}` : "no peer selected";
+  ctx.peer ? `${ctx.name} · ${ctx.online ? `online, ${pathLabel(ctx.peer.presence.path)}` : "offline"}` : "no device selected";
 
 export function Icon({ name, size = 18, className }: { name: IconName; size?: number; className?: string }) {
   return (
@@ -87,6 +92,39 @@ export function Meter({ value, tone = "" }: { value: number; tone?: string }) {
     <div className="meter">
       <div className={tone} style={{ width: `${Math.min(100, Math.max(0, value))}%` }} />
     </div>
+  );
+}
+
+/** Follows the pointer by itself and calls `onCommit` once it rests, so a drag doesn't send every step. */
+export function Slider({ value, label, onCommit }: { value: number; label: string; onCommit: (value: number) => Promise<unknown> }) {
+  const [draft, setDraft] = useState<number | null>(null);
+  const commit = useRef(onCommit);
+  commit.current = onCommit;
+  useEffect(() => {
+    if (draft === null) return;
+    const timer = window.setTimeout(async () => {
+      await commit.current(draft);
+      setDraft((current) => (current === draft ? null : current));
+    }, 140);
+    return () => window.clearTimeout(timer);
+  }, [draft]);
+  const shown = draft ?? value;
+  return (
+    <label className="stack" style={{ gap: 6 }}>
+      <span className="between">
+        <span className="sub">{label}</span>
+        <span className="mono sub">{`${shown}%`}</span>
+      </span>
+      <input
+        type="range"
+        className="slider"
+        min={0}
+        max={100}
+        value={shown}
+        style={{ "--fill": `${shown}%` } as CSSProperties}
+        onChange={(e) => setDraft(Number(e.target.value))}
+      />
+    </label>
   );
 }
 
@@ -195,11 +233,14 @@ export function PageHead({ title, sub, badge, children }: { title: string; sub: 
 export function Offline({ ctx }: { ctx: Ctx }) {
   return (
     <section className="card">
-      <h2>{ctx.peer ? "Peer offline" : "No peer selected"}</h2>
+      <span className="icon-box">
+        <Icon name="devices" size={20} />
+      </span>
+      <h2>{ctx.peer ? `${ctx.name} is offline` : "No device selected"}</h2>
       <p className="empty">
         {ctx.peer
-          ? `Start Koyuki Bridge on ${ctx.name} to use this page. ${formatLastSeen(ctx.peer.presence.last_seen_unix)}.`
-          : "Pair a device with the koyuki CLI, then pick it in the sidebar."}
+          ? `Open Koyuki Lynk on ${ctx.name} to use this page. ${formatLastSeen(ctx.peer.presence.last_seen_unix)}.`
+          : "Click Pair device in the sidebar, then choose the device there."}
       </p>
     </section>
   );
@@ -236,8 +277,11 @@ export function useLoad<T>(enabled: boolean, fetcher: () => Promise<T>, deps: un
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, ...deps]);
   useEffect(() => {
+    // What was loaded belongs to something else, such as another folder or device.
+    setState({ data: null, error: null, loading: enabled });
     void reload();
     return () => void call.current++;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reload]);
   return { ...state, reload };
 }

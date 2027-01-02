@@ -119,7 +119,7 @@ export function Notifications({ ctx }: { ctx: Ctx }) {
     <>
       <PageHead
         title="Notifications"
-        sub="Mirrored from paired phones (last 50 in bridge-notifs.json) · reply or dismiss directly"
+        sub="The last 50 from your phone. Dismissing one here also dismisses it there."
       >
         <Btn icon="refresh" onClick={list.reload}>
           Refresh
@@ -134,7 +134,7 @@ export function Notifications({ ctx }: { ctx: Ctx }) {
           <Status
             load={list}
             what="notifications"
-            empty="No notifications yet. Enable Mirror Notif in the Koyuki Mobile More tab and choose which apps to forward."
+            empty="No notifications yet. On your phone, open More, turn on Notifications on PC and choose the apps."
           />
         </section>
       )}

@@ -1,6 +1,6 @@
 // Unified Messages inbox grouping chat notifications (WhatsApp, Telegram, Facebook, Discord, etc.)
 // by sender and app, with filter pills and inline quick reply.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { ChatMessage, Ctx, MirroredNotif } from "../types";
@@ -12,7 +12,8 @@ interface Conversation {
   app: string;
   fromNodeId: string;
   fromName: string;
-  latestKey: string;
+  /** The newest notification that takes a reply. */
+  replyKey: string;
   latestTs: number;
   latestBody: string;
   canReply: boolean;
@@ -25,7 +26,8 @@ export function Messages({ ctx }: { ctx: Ctx }) {
   const [appFilter, setAppFilter] = useState("All");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string>("");
-  const [reply, setReply] = useState("");
+  // One draft per conversation, so text never ends up in somebody else's chat.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
 
   useEffect(() => {
@@ -44,7 +46,7 @@ export function Messages({ ctx }: { ctx: Ctx }) {
     return ["All", ...Array.from(set).sort((a, b) => (a === "Device Chat" ? -1 : b === "Device Chat" ? 1 : a.localeCompare(b)))];
   }, [list.data]);
 
-  const conversations = useMemo<Conversation[]>(() => {
+  const all = useMemo<Conversation[]>(() => {
     const byId = new Map<string, Conversation>();
     // Include Device Chat threads (PC <-> Phone/Laptop direct chat)
     const chatByPeer = new Map<string, ChatMessage[]>();
@@ -70,8 +72,8 @@ export function Messages({ ctx }: { ctx: Ctx }) {
         app: "Device Chat",
         fromNodeId: peerNodeId,
         fromName: peerName,
-        latestKey: "__device_chat__",
-        latestTs: last?.ts_ms ?? Date.now(),
+        replyKey: "",
+        latestTs: last?.ts_ms ?? 0,
         latestBody: last ? `${last.outgoing ? "You: " : ""}${last.text}` : "Send a quick note to your device",
         canReply: true,
         messages: sorted.map((m) => ({
@@ -99,25 +101,29 @@ export function Messages({ ctx }: { ctx: Ctx }) {
           app: n.app,
           fromNodeId: n.from_node_id,
           fromName: n.from_name,
-          latestKey: n.key,
+          replyKey: n.can_reply ? n.key : "",
           latestTs: n.ts_ms,
           latestBody: n.body || n.title,
           canReply: n.can_reply,
           messages: [n],
         });
       } else {
+        // The list comes newest first.
         existing.messages.push(n);
-        if (n.ts_ms >= existing.latestTs) {
-          existing.latestTs = n.ts_ms;
-          existing.latestKey = n.key;
-          existing.latestBody = n.body || n.title;
-          existing.canReply = existing.canReply || n.can_reply;
+        if (n.can_reply && !existing.canReply) {
+          existing.canReply = true;
+          existing.replyKey = n.key;
         }
       }
     }
-    const q = search.trim().toLowerCase();
     return Array.from(byId.values())
       .map((c) => ({ ...c, messages: [...c.messages].sort((a, b) => a.ts_ms - b.ts_ms) }))
+      .sort((a, b) => b.latestTs - a.latestTs);
+  }, [list.data, deviceChats.data, ctx.peer, ctx.peers]);
+
+  const conversations = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return all
       .filter((c) => (appFilter === "All" || c.app === appFilter))
       .filter(
         (c) =>
@@ -125,11 +131,25 @@ export function Messages({ ctx }: { ctx: Ctx }) {
           c.sender.toLowerCase().includes(q) ||
           c.app.toLowerCase().includes(q) ||
           c.latestBody.toLowerCase().includes(q),
-      )
-      .sort((a, b) => b.latestTs - a.latestTs);
-  }, [list.data, appFilter, search]);
+      );
+  }, [all, appFilter, search]);
 
-  const active = conversations.find((c) => c.id === selectedId) ?? conversations[0] ?? null;
+  // Open the newest conversation once. After that only a click changes it, never a new message.
+  const firstId = conversations[0]?.id;
+  useEffect(() => {
+    if (!selectedId && firstId) setSelectedId(firstId);
+  }, [selectedId, firstId]);
+
+  const active = all.find((c) => c.id === selectedId) ?? null;
+  // Shows the newest message when a conversation opens or gets one.
+  const bottom = useRef<HTMLDivElement>(null);
+  const shownCount = active?.messages.length ?? 0;
+  useEffect(() => {
+    bottom.current?.scrollIntoView({ block: "nearest" });
+  }, [active?.id, shownCount]);
+
+  const reply = (active && drafts[active.id]) || "";
+  const setDraft = (id: string, text: string) => setDrafts((prev) => ({ ...prev, [id]: text }));
   const onlineIds = new Set(
     ctx.peers.filter((p) => p.presence.state === "online").map((p) => p.record.node_id),
   );
@@ -142,14 +162,14 @@ export function Messages({ ctx }: { ctx: Ctx }) {
     try {
       const ok =
         active.app === "Device Chat"
-          ? await ctx.run("send_chat_note", { peer: active.fromName, text: reply.trim() }, `Sent to ${active.fromName}`)
+          ? await ctx.run("send_chat_note", { peer: active.fromNodeId, text: reply.trim() }, `Sent to ${active.fromName}`)
           : await ctx.run(
               "reply_notif",
-              { peer: active.fromNodeId, key: active.latestKey, text: reply.trim() },
+              { peer: active.fromNodeId, key: active.replyKey, text: reply.trim() },
               `Replied to ${active.sender} via ${active.app}`,
             );
       if (ok) {
-        setReply("");
+        setDraft(active.id, "");
         await list.reload();
         await deviceChats.reload();
       }
@@ -162,7 +182,7 @@ export function Messages({ ctx }: { ctx: Ctx }) {
     <>
       <PageHead
         title="Messages"
-        sub="Grouped chat conversations from phone notifications (WhatsApp, Telegram, Facebook, Discord, etc.)"
+        sub="Chats from your phone's notifications, and notes between your own devices"
       >
         <Btn icon="refresh" onClick={list.reload}>
           Refresh
@@ -181,7 +201,7 @@ export function Messages({ ctx }: { ctx: Ctx }) {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
-          <div className="chips">
+          <div className="chips line">
             {apps.map((app) => (
               <button
                 key={app}
@@ -198,7 +218,7 @@ export function Messages({ ctx }: { ctx: Ctx }) {
             <SkeletonRows count={4} />
           ) : conversations.length === 0 ? (
             <div className="empty">
-              No chat messages yet. Enable WhatsApp or other chat apps in Koyuki Mobile → More → Notification Mirror.
+              No chat messages yet. Choose WhatsApp or other chat apps on your phone: Koyuki Lynk → More → Notifications on PC.
             </div>
           ) : (
             <div className="stack" style={{ gap: 4, overflowY: "auto" }}>
@@ -216,10 +236,10 @@ export function Messages({ ctx }: { ctx: Ctx }) {
                         {c.sender}
                       </span>
                       <span className="sub" style={{ fontSize: 11 }}>
-                        {new Date(c.latestTs).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}
+                        {c.latestTs > 0 && new Date(c.latestTs).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}
                       </span>
                     </div>
-                    <div className="row tight">
+                    <div className="row tight nowrap">
                       <span className="badge soft" style={{ fontSize: 10, padding: "1px 6px" }}>
                         {c.app}
                       </span>
@@ -249,7 +269,7 @@ export function Messages({ ctx }: { ctx: Ctx }) {
                   </div>
                 </div>
                 <span className={`badge ${activeOnline ? "t-ok" : "sub"}`}>
-                  {activeOnline ? "Phone online" : "Phone offline"}
+                  {activeOnline ? "Online" : "Offline"}
                 </span>
               </div>
 
@@ -260,12 +280,7 @@ export function Messages({ ctx }: { ctx: Ctx }) {
                   active.messages.map((m) => (
                     <div
                       key={`${m.key}-${m.ts_ms}`}
-                      className="msg-bubble"
-                      style={
-                        m.from_name === "You"
-                          ? { alignSelf: "flex-end", background: "var(--secondary-box)", borderColor: "var(--primary)" }
-                          : undefined
-                      }
+                      className={`msg-bubble ${m.from_name === "You" ? "mine" : ""}`}
                     >
                       <div>{m.body || m.title}</div>
                       <div className="sub" style={{ fontSize: 11, marginTop: 4 }}>
@@ -274,6 +289,7 @@ export function Messages({ ctx }: { ctx: Ctx }) {
                     </div>
                   ))
                 )}
+                <div ref={bottom} />
               </div>
 
               <form className="row nowrap" onSubmit={sendReply} style={{ paddingTop: 8, borderTop: "1px solid var(--line)" }}>
@@ -281,14 +297,14 @@ export function Messages({ ctx }: { ctx: Ctx }) {
                   className="field"
                   placeholder={
                     !active.canReply
-                      ? `${active.app} notification does not expose inline reply`
+                      ? `${active.app} can't be answered from here`
                       : activeOnline
-                        ? `Reply to ${active.sender} via ${active.app}...`
+                        ? `Message ${active.sender}...`
                         : `${active.fromName} is offline`
                   }
                   disabled={!active.canReply || !activeOnline || sending}
                   value={reply}
-                  onChange={(e) => setReply(e.target.value)}
+                  onChange={(e) => setDraft(active.id, e.target.value)}
                 />
                 <Btn
                   type="submit"

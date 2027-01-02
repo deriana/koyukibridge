@@ -41,16 +41,15 @@ export function Terminal({ ctx }: { ctx: Ctx }) {
 
   return (
     <>
-      <PageHead title="Terminal & SSH" sub="Tunnels to the peer's own OpenSSH server · port 22 only, with your usual SSH keys">
+      <PageHead title="Terminal" sub="SSH to your PC or laptop from anywhere · with your usual SSH keys">
         <Btn icon="refresh" onClick={proxies.reload}>
-          Refresh tunnels
+          Refresh
         </Btn>
       </PageHead>
 
       <section className="card flush">
         <div className="between">
-          <h2>SSH peers</h2>
-          <span className="mono sub">Target port: 22</span>
+          <h2>Devices</h2>
         </div>
         {ctx.peers.length === 0 ? (
           <div className="empty">No paired devices yet.</div>
@@ -58,9 +57,8 @@ export function Terminal({ ctx }: { ctx: Ctx }) {
           <table className="table">
             <thead>
               <tr>
-                <th>Peer</th>
+                <th>Device</th>
                 <th>Status</th>
-                <th>HostKeyAlias</th>
                 <th className="end">Actions</th>
               </tr>
             </thead>
@@ -72,25 +70,22 @@ export function Terminal({ ctx }: { ctx: Ctx }) {
                 const android = osName(p.record.os) === "android";
                 return (
                   <tr key={p.record.node_id}>
-                    <td className="mono">{peer}</td>
+                    <td>{peer}</td>
                     <td className={port ? "t-ok" : "sub"}>
-                      {port ? `Proxy on 127.0.0.1:${port}` : android ? "No SSH server on Android" : online ? `Online (${p.presence.path})` : "Offline"}
-                    </td>
-                    <td className="mono sub" title={alias(p)}>
-                      {android ? "-" : `${alias(p).slice(0, 15)}...`}
+                      {port ? `Ready on port ${port}` : android ? "Phones have no SSH" : online ? `Online (${p.presence.path})` : "Offline"}
                     </td>
                     <td className="end">
                       {port ? (
-                        <Btn look="md danger" onClick={() => act("ssh_proxy_stop", { peer }, `Stopped proxy for ${peer}`)}>
-                          Stop proxy
+                        <Btn look="md danger" onClick={() => act("ssh_proxy_stop", { peer }, `Stopped ${peer}`)}>
+                          Stop
                         </Btn>
                       ) : (
                         <Btn
                           look="md primary"
                           disabled={!online || android}
-                          onClick={() => act("ssh_proxy_start", { peer, port: FIRST_PORT + i }, `Proxy for ${peer} is on port ${FIRST_PORT + i}`)}
+                          onClick={() => act("ssh_proxy_start", { peer, port: FIRST_PORT + i }, `${peer} is ready on port ${FIRST_PORT + i}`)}
                         >
-                          {`Start proxy (-p ${FIRST_PORT + i})`}
+                          Start
                         </Btn>
                       )}
                     </td>
@@ -111,14 +106,14 @@ export function Terminal({ ctx }: { ctx: Ctx }) {
               <Snippet
                 key={p.record.node_id}
                 ctx={ctx}
-                label={`Through the running proxy to ${p.record.name}`}
+                label={`Connect to ${p.record.name}`}
                 text={`ssh -p ${running[p.record.name]} -o HostKeyAlias=${alias(p)} <user>@127.0.0.1`}
               />
             ))}
-          <Snippet ctx={ctx} label="Interactive session in one command" text={`koyukibridge ssh ${example}`} />
-          <Snippet ctx={ctx} label="ProxyCommand for VS Code Remote-SSH and scp" text={`koyukibridge ssh-stdio ${example}`} />
+          <Snippet ctx={ctx} label="Everything in one command" text={`koyukibridge ssh ${example}`} />
+          <Snippet ctx={ctx} label="ProxyCommand, for VS Code and scp" text={`koyukibridge ssh-stdio ${example}`} />
         </div>
-        <p className="sub">Proxies started here stop when Koyuki Bridge closes.</p>
+        <p className="sub">Connections started here stop when Koyuki Lynk closes.</p>
       </section>
     </>
   );
@@ -215,7 +210,7 @@ function Switch({ ctx, settings, flag, label, text }: { ctx: Ctx; settings: Brid
     <div className="between">
       <div>
         <h3>{label}</h3>
-        <p className="sub">{`${text} (${flag})`}</p>
+        <p className="sub">{text}</p>
       </div>
       <Toggle on={settings[flag]} label={label} onChange={(on) => ctx.saveSetting(flag, String(on))} />
     </div>
@@ -229,9 +224,9 @@ function FolderField({ ctx, value, setting, label }: { ctx: Ctx; value: string; 
   };
   return (
     <label className="field-label">
-      {`${label} (${setting})`}
+      {label}
       <div className="row nowrap">
-        <input className="field mono" readOnly value={value} placeholder="PATH (auto)" title={value} />
+        <input className="field mono" readOnly value={value} placeholder="Found automatically" title={value} />
         <Btn onClick={choose}>Change</Btn>
       </div>
     </label>
@@ -261,7 +256,7 @@ export function Settings({ ctx }: { ctx: Ctx }) {
 
   return (
     <>
-      <PageHead title="Settings" sub="Saved to bridge.toml right away · the engine picks changes up on its next sync">
+      <PageHead title="Settings" sub="Changes are saved right away">
         <Btn icon="refresh" onClick={ctx.reloadSettings}>
           Reload
         </Btn>
@@ -274,15 +269,15 @@ export function Settings({ ctx }: { ctx: Ctx }) {
       ) : (
         <div className="cols even">
           <section className="card">
-            <h2>General & notifications</h2>
+            <h2>This PC</h2>
             <div className="list">
               <form className="field-label" onSubmit={saveDeviceName}>
-                This device name (device_name)
+                Name
                 <div className="row nowrap">
                   <input
                     className="field"
                     maxLength={64}
-                    placeholder="System hostname (auto)"
+                    placeholder="Computer name"
                     value={deviceName}
                     onChange={(e) => setDeviceName(e.target.value)}
                   />
@@ -302,39 +297,39 @@ export function Settings({ ctx }: { ctx: Ctx }) {
                 </div>
               </form>
               <label className="field-label">
-                This device icon (device_kind)
+                Kind of device
                 <select
                   className="field"
                   value={settings.device_kind ?? "auto"}
                   onChange={(e) => ctx.saveSetting("device_kind", e.target.value)}
                 >
                   <option value="auto">Auto-detect (battery → Laptop, else Desktop)</option>
-                  <option value="desktop">Desktop Monitor</option>
+                  <option value="desktop">Desktop PC</option>
                   <option value="laptop">Laptop</option>
                 </select>
               </label>
-              <Switch ctx={ctx} settings={settings} flag="theme_sync" label="Theme sync" text="Accept theme.json palettes from koyukishell" />
-              <Switch ctx={ctx} settings={settings} flag="enable_notify" label="Desktop notifications" text="Alerts for codes, drops and messages from peers" />
-              <Switch ctx={ctx} settings={settings} flag="enable_remote_input" label="Remote input (Deck)" text="Allow touchpad, keyboard and shortcuts from paired phones" />
-              <Switch ctx={ctx} settings={settings} flag="enable_screen_share" label="Share this screen to phone" text="Stream live H.264 video of the primary monitor to paired phones" />
+              <Switch ctx={ctx} settings={settings} flag="theme_sync" label="Theme sync" text="Take over the colours of Koyuki Shell" />
+              <Switch ctx={ctx} settings={settings} flag="enable_notify" label="Desktop notifications" text="For codes, files and messages from your devices" />
+              <Switch ctx={ctx} settings={settings} flag="enable_remote_input" label="Control from phone" text="Touchpad, keyboard and shortcuts" />
+              <Switch ctx={ctx} settings={settings} flag="enable_screen_share" label="Show this screen on phone" text="Live video of the main monitor" />
             </div>
           </section>
 
           <section className="card">
             <h2>Clipboard</h2>
             <div className="list">
-              <Switch ctx={ctx} settings={settings} flag="enable_clipboard" label="Clipboard sync" text="Share copied text with online peers" />
-              <Switch ctx={ctx} settings={settings} flag="enable_clipboard_images" label="Clipboard images" text="Share copied PNG images up to 2 MiB" />
-              <Switch ctx={ctx} settings={settings} flag="auto_otp" label="Auto-OTP extraction" text="Copy just the 4-8 digit code from short messages" />
+              <Switch ctx={ctx} settings={settings} flag="enable_clipboard" label="Clipboard sync" text="Share copied text with your devices" />
+              <Switch ctx={ctx} settings={settings} flag="enable_clipboard_images" label="Clipboard images" text="Share copied pictures up to 2 MB" />
+              <Switch ctx={ctx} settings={settings} flag="auto_otp" label="Copy login codes" text="Only the code from a message, ready to paste" />
             </div>
           </section>
 
           <section className="card">
-            <h2>Backup & directories</h2>
-            <Switch ctx={ctx} settings={settings} flag="auto_backup_lan" label="LAN photo auto-backup" text="Send new Pictures while the target peer is on LAN" />
+            <h2>Backup and folders</h2>
+            <Switch ctx={ctx} settings={settings} flag="auto_backup_lan" label="Back up pictures" text="Sends new pictures to the device below on the same Wi-Fi" />
             <div className="section">
               <label className="field-label">
-                Auto-backup peer (auto_backup_peer)
+                Back up to
                 <select className="field mono" value={target} onChange={(e) => ctx.saveSetting("auto_backup_peer", e.target.value)}>
                   <option value="">Not set</option>
                   {names.map((name) => (
@@ -342,25 +337,21 @@ export function Settings({ ctx }: { ctx: Ctx }) {
                   ))}
                 </select>
               </label>
-              <FolderField ctx={ctx} value={settings.drop_dir} setting="drop_dir" label="Drop folder" />
-              <FolderField ctx={ctx} value={settings.backup_dir} setting="backup_dir" label="Photo backup folder" />
-              <FolderField ctx={ctx} value={settings.scrcpy_dir ?? ""} setting="scrcpy_dir" label="scrcpy & adb folder" />
+              <FolderField ctx={ctx} value={settings.drop_dir} setting="drop_dir" label="Received files" />
+              <FolderField ctx={ctx} value={settings.backup_dir} setting="backup_dir" label="Photos from the phone" />
+              <FolderField ctx={ctx} value={settings.scrcpy_dir ?? ""} setting="scrcpy_dir" label="scrcpy and adb" />
             </div>
           </section>
 
           <section className="card">
-            <h2>Connection & runtime</h2>
+            <h2>Connection</h2>
             <div className="list">
               <div className="between">
-                <span className="sub">Daemon</span>
-                <span className="mono">koyukid --features bridge</span>
-              </div>
-              <div className="between">
-                <span className="sub">IPC status</span>
+                <span className="sub">Koyuki engine</span>
                 <span className={`mono ${ctx.ipcError ? "t-err" : "t-ok"}`}>{ctx.ipcError ? "Not reachable" : "Connected"}</span>
               </div>
               <div className="between">
-                <span className="sub">Selected peer</span>
+                <span className="sub">Selected device</span>
                 <span className="mono truncate">
                   {ctx.peer ? `${ctx.name} (${ctx.online ? ctx.peer.presence.path : "offline"})` : "none"}
                 </span>
@@ -375,9 +366,9 @@ export function Settings({ ctx }: { ctx: Ctx }) {
           </section>
 
           <section className="card">
-            <h2>Data & privacy</h2>
+            <h2>Saved history</h2>
             <p className="sub">
-              Wipe all local Timeline history, Device Chat, Clipboard history (including pinned), and Mirrored Notifications on this PC. Your paired devices and settings stay intact.
+              Clears the timeline, chat, clipboard (pinned too) and notifications on this PC. Paired devices and settings stay.
             </p>
             <div className="row">
               <Btn icon="delete_sweep" look="danger" onClick={() => void clearAllData()}>

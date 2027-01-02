@@ -1,4 +1,4 @@
-/* Koyuki Bridge design system: deep navy surfaces, 1px borders, ice-blue actions. */
+/* Koyuki Lynk design system: deep navy surfaces, 1px borders, ice-blue actions. */
 :root {
   color-scheme: dark;
   --bg: #0b111a;
@@ -283,6 +283,10 @@ button:disabled {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+[hidden] {
+  display: none !important;
 }
 
 .row.tight {
@@ -697,6 +701,8 @@ button:disabled {
 }
 
 .file {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -788,8 +794,8 @@ pre.clip {
 
 .photos {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 14px 10px;
   padding: 4px 16px 16px;
 }
 
@@ -824,10 +830,24 @@ pre.clip {
   border-color: var(--primary);
 }
 
+.photo:hover img {
+  transform: scale(1.04);
+}
+
+.photo-none {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .photo-box img {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  transition: transform 160ms ease-out;
 }
 
 .notice {
@@ -844,7 +864,8 @@ pre.clip {
   position: fixed;
   right: 24px;
   bottom: 24px;
-  z-index: 10;
+  /* Above the dialogs, which are at 40. */
+  z-index: 60;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1122,6 +1143,18 @@ pre.clip {
   gap: 6px;
 }
 
+/* One line that scrolls sideways, for lists that can get long. */
+.chips.line {
+  flex: none;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.chips.line .chip {
+  flex: none;
+}
+
 .chip {
   padding: 5px 12px;
   border-radius: 99px;
@@ -1262,7 +1295,8 @@ pre.clip {
   display: grid;
   grid-template-columns: 300px minmax(0, 1fr);
   gap: 14px;
-  min-height: 520px;
+  height: calc(100vh - 128px);
+  min-height: 440px;
 }
 
 .msg-list {
@@ -1274,6 +1308,12 @@ pre.clip {
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   min-height: 0;
+  min-width: 0;
+}
+
+/* `.field` grows sideways in a row, which would be downwards here. */
+.msg-list > .field {
+  flex: none;
 }
 
 .msg-thread-item {
@@ -1318,13 +1358,16 @@ pre.clip {
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: var(--r-md);
+  min-width: 0;
+  min-height: 0;
 }
 
 .msg-bubbles {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 440px;
+  min-height: 0;
   overflow-y: auto;
   padding-right: 4px;
 }
@@ -1337,6 +1380,81 @@ pre.clip {
   border: 1px solid var(--line);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.msg-bubble {
+  align-self: flex-start;
+}
+
+.msg-bubble.mine {
+  align-self: flex-end;
+  background: var(--secondary-box);
+  border-color: transparent;
+}
+
+/* A range input whose filled part follows the thumb without a transition, so it never lags. */
+.slider {
+  appearance: none;
+  width: 100%;
+  height: 20px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--primary) var(--fill), var(--track) var(--fill));
+}
+
+.slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -5px;
+  border: 3px solid var(--card);
+  border-radius: 50%;
+  background: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary);
+}
+
+.segmented {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--field);
+}
+
+.segmented .btn {
+  flex: 1;
+  border-color: transparent;
+}
+
+details > summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+details > summary:hover {
+  color: var(--ink);
+}
+
+details[open] > summary {
+  margin-bottom: 12px;
+}
+
+.steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 20px;
+  color: var(--muted);
 }
 
 /* Control Deck Page */
@@ -1378,6 +1496,15 @@ pre.clip {
   .home-grid,
   .msg-layout {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .msg-layout {
+    height: auto;
+  }
+  .msg-list {
+    max-height: 320px;
+  }
+  .msg-pane {
+    min-height: 420px;
   }
   .hero-media {
     padding-left: 0;

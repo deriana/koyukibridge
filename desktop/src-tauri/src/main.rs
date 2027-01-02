@@ -12,7 +12,7 @@ use koyukibridge::clip::{
     delete_history_item_at, load_history, pin_history_item_at,
 };
 use koyukibridge::config::{
-    BridgeSettings, apply_setting_kv, default_config_path, load_settings, save_settings_to,
+    BridgeSettings, apply_setting_kv, default_config_path, load_settings, update_settings,
 };
 use koyukibridge::fs::FsEntry;
 use koyukibridge::ipc::build_ipc_client;
@@ -21,8 +21,8 @@ use koyukibridge::notif::{
     load_notifs, remove_notif_at,
 };
 use koyukibridge::pair_lan::{
-    LanPairService, LocalIdentity, NearbyDevice, PendingPairRequest, discover_nearby,
-    generate_6digit_code, redeem_short_code, request_nearby_pair,
+    LanPairService, LocalIdentity, NearbyDevice, PairAttempt, PendingPairRequest, discover_nearby,
+    generate_6digit_code, redeem_short_code,
 };
 use koyukibridge::photo::{PhotoAlbum, PhotoEntry};
 use koyukibridge::remote::{MediaAction, NowPlaying, collect_now_playing};
@@ -87,6 +87,13 @@ struct PairSessionView {
     expires_at_ms: u64,
 }
 
+/// A ticket that waits until the user says that both screens show the same PIN.
+#[derive(Clone, Serialize)]
+struct PairOffer {
+    node_id: String,
+    ticket: String,
+}
+
 #[derive(Clone, Serialize)]
 struct PhoneMirrorMetaEvent {
     id: String,
@@ -123,7 +130,17 @@ async fn resolve_local_identity() -> Result<LocalIdentity, String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or(info.meta.name);
+    let mut lan_ips: Vec<std::net::Ipv4Addr> = info
+        .direct_addrs
+        .iter()
+        .filter_map(|addr| addr.parse::<std::net::SocketAddrV4>().ok())
+        .map(|addr| *addr.ip())
+        .filter(|ip| ip.is_private())
+        .collect();
+    lan_ips.sort_unstable();
+    lan_ips.dedup();
     Ok(LocalIdentity {
+        lan_ips,
         node_id: info.meta.node_id,
         name: display_name,
         os: std::env::consts::OS.to_string(),
@@ -153,7 +170,7 @@ async fn pair_create_session(
     let resp = client.pair(ttl).await.map_err(err_str)?;
     let short_code = generate_6digit_code();
     let svc = ensure_lan_pair(&lan_pair.0).await?;
-    svc.register_short_code(short_code.clone(), resp.ticket.clone(), ttl);
+    svc.register_short_code(&short_code, ttl);
     let expires_at_ms = koyukibridge::clip::now_ms() + ttl * 1000;
     Ok(PairSessionView {
         ticket: resp.ticket,
@@ -163,21 +180,28 @@ async fn pair_create_session(
 }
 
 #[tauri::command]
-async fn pair_join_ticket(ticket: String) -> Result<String, String> {
+async fn pair_join_ticket(ticket: String, node_id: Option<String>) -> Result<String, String> {
     let clean = ticket.trim();
     if clean.is_empty() {
         return Err("Paste a koyuki1:... ticket first".into());
     }
     let client = build_ipc_client().map_err(err_str)?;
-    let rec = client.join(clean).await.map_err(err_str)?;
+    let rec = match node_id {
+        Some(id) => client.join_from(clean, &id).await,
+        None => client.join(clean).await,
+    }
+    .map_err(err_str)?;
     Ok(rec.name)
 }
 
 #[tauri::command]
 async fn pair_join_short_code(code: String) -> Result<String, String> {
-    let (_peer_hint, ticket) = redeem_short_code(&code).await.map_err(err_str)?;
+    let me = resolve_local_identity().await?;
+    let (host, ticket) = redeem_short_code(&code, &me)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
     let client = build_ipc_client().map_err(err_str)?;
-    let rec = client.join(&ticket).await.map_err(err_str)?;
+    let rec = client.join_from(&ticket, &host).await.map_err(err_str)?;
     Ok(rec.name)
 }
 
@@ -187,22 +211,22 @@ async fn pair_discover_nearby(
 ) -> Result<Vec<NearbyDevice>, String> {
     let id = resolve_local_identity().await?;
     let _ = ensure_lan_pair(&lan_pair.0).await;
-    discover_nearby(&id.node_id, 1300).await.map_err(err_str)
+    discover_nearby(&id, 1300).await.map_err(err_str)
 }
 
 #[tauri::command]
 async fn pair_request_nearby(
-    addr: String,
-    tcp_port: u16,
-    pin: String,
-) -> Result<String, String> {
-    let id = resolve_local_identity().await?;
-    let ticket = request_nearby_pair(&addr, tcp_port, &id, &pin)
+    app: tauri::AppHandle,
+    device: NearbyDevice,
+) -> Result<PairOffer, String> {
+    let me = resolve_local_identity().await?;
+    let attempt = PairAttempt::start(&device, &me, None)
         .await
-        .map_err(err_str)?;
-    let client = build_ipc_client().map_err(err_str)?;
-    let rec = client.join(&ticket).await.map_err(err_str)?;
-    Ok(rec.name)
+        .map_err(|err| format!("{err:#}"))?;
+    app.emit("pair-pin", attempt.pin.clone()).map_err(err_str)?;
+    let node_id = attempt.host_node_id.clone();
+    let ticket = attempt.ticket().await.map_err(err_str)?;
+    Ok(PairOffer { node_id, ticket })
 }
 
 #[tauri::command]
@@ -221,8 +245,11 @@ async fn pair_respond_incoming(
 ) -> Result<(), String> {
     let svc = ensure_lan_pair(&lan_pair.0).await?;
     if accept {
+        let from = svc
+            .pending_node_id(&id)
+            .ok_or("Pair request already expired")?;
         let client = build_ipc_client().map_err(err_str)?;
-        let resp = client.pair(120).await.map_err(err_str)?;
+        let resp = client.pair_for(120, &from).await.map_err(err_str)?;
         if !svc.respond_pending(&id, Ok(resp.ticket)) {
             return Err("Pair request already expired".into());
         }
@@ -681,24 +708,18 @@ async fn save_deck_pages(pages_json: String, peer: Option<String>) -> Result<(),
     save_deck_pages_json(&pages_json).map_err(err_str)?;
     if let Some(p) = peer
         && !p.is_empty()
-        && let Ok(client) = build_ipc_client()
     {
-        let _ = koyukibridge::send_deck_sync_checked(&client, &p, &pages_json).await;
+        let client = build_ipc_client().map_err(err_str)?;
+        koyukibridge::send_deck_sync_checked(&client, &p, &pages_json)
+            .await
+            .map_err(|err| format!("Saved on this PC, but not on {p}: {err}"))?;
     }
     Ok(())
 }
 
 #[tauri::command]
-async fn reset_deck_pages(peer: Option<String>) -> Result<String, String> {
-    let def = default_deck_pages_json();
-    save_deck_pages_json(&def).map_err(err_str)?;
-    if let Some(p) = peer
-        && !p.is_empty()
-        && let Ok(client) = build_ipc_client()
-    {
-        let _ = koyukibridge::send_deck_sync_checked(&client, &p, &def).await;
-    }
-    Ok(def)
+fn default_deck_pages() -> String {
+    default_deck_pages_json()
 }
 
 #[tauri::command]
@@ -907,7 +928,14 @@ async fn photo_preview(peer: String, name: String, id: Option<String>) -> Result
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp = std::env::temp_dir().join(format!("koyuki-preview-{}-{seq}.{ext}", std::process::id()));
-    let res = koyukibridge::pull_remote_photo_checked(&client, &peer, &name, id, &tmp).await;
+    // Looking at a photo is not saving it, so this skips the timeline.
+    let res = match koyukibridge::ensure_peer_online(&client, &peer).await {
+        Ok(target) => {
+            let node_id = &target.record.node_id;
+            koyukibridge::photo::request_photo_pull(&client, node_id, &name, id, &tmp).await
+        }
+        Err(err) => Err(err),
+    };
     if let Err(err) = res {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(err.to_string());
@@ -1058,20 +1086,15 @@ fn get_settings() -> BridgeSettings {
 
 #[tauri::command]
 fn set_setting(key: String, value: String) -> Result<BridgeSettings, String> {
-    let path = default_config_path();
-    let mut settings = load_settings();
-    apply_setting_kv(&mut settings, &key, &value).map_err(err_str)?;
-    save_settings_to(&path, &settings).map_err(err_str)?;
-    Ok(settings)
+    update_settings(&default_config_path(), |s| apply_setting_kv(s, &key, &value))
+        .map_err(|err| format!("{err:#}"))
 }
 
 #[tauri::command]
 fn set_peer_alias(node_id: String, alias: String) -> Result<BridgeSettings, String> {
-    let path = default_config_path();
-    let mut settings = load_settings();
-    apply_setting_kv(&mut settings, &format!("peer_alias:{node_id}"), &alias).map_err(err_str)?;
-    save_settings_to(&path, &settings).map_err(err_str)?;
-    Ok(settings)
+    let key = format!("peer_alias:{node_id}");
+    update_settings(&default_config_path(), |s| apply_setting_kv(s, &key, &alias))
+        .map_err(|err| format!("{err:#}"))
 }
 
 fn main() {
@@ -1108,7 +1131,7 @@ fn main() {
             type_on_phone,
             get_deck_pages,
             save_deck_pages,
-            reset_deck_pages,
+            default_deck_pages,
             start_standard_phone_mirror,
             stop_standard_phone_mirror,
             send_phone_input,
@@ -1168,5 +1191,5 @@ fn main() {
             set_peer_alias,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Koyuki Bridge desktop UI");
+        .expect("error while running Koyuki Lynk desktop UI");
 }

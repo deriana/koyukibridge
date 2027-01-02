@@ -15,10 +15,12 @@ import {
   Offline,
   PageHead,
   Skeleton,
+  Slider,
   Status,
   formatDuration,
   formatLastSeen,
   formatTime,
+  pathLabel,
   inferDeviceKind,
   osName,
   peerLine,
@@ -132,8 +134,12 @@ export function Control({ ctx }: { ctx: Ctx }) {
   const { name: peer, online, isPhone, run } = ctx;
 
   useEffect(() => {
+    let tick = 0;
     const t = window.setInterval(() => {
-      if (online) void peerMedia.reload();
+      // Nobody is looking, and each question wakes the peer: that empties a phone's battery.
+      if (document.hidden || !document.hasFocus()) return;
+      tick += 1;
+      if (online && (!isPhone || tick % 4 === 0)) void peerMedia.reload();
       void localMedia.reload();
       if (isPhone) void recentNotifs.reload();
       void chatList.reload();
@@ -281,6 +287,15 @@ export function Control({ ctx }: { ctx: Ctx }) {
     }
   };
 
+  const setPhoneVolume = async (value: number) => {
+    try {
+      await invoke("set_phone_control", { peer, action: "media_volume", value });
+      await phoneControls.reload();
+    } catch (err) {
+      ctx.notify("err", String(err));
+    }
+  };
+
   const pc = phoneControls.data;
 
   return (
@@ -289,7 +304,7 @@ export function Control({ ctx }: { ctx: Ctx }) {
         title="Home"
         sub={
           ctx.peer
-            ? [peer, osName(ctx.peer.record.os), online ? `${presence?.path ?? "online"}${presence?.rtt_ms !== undefined ? ` · ${presence.rtt_ms.toFixed(0)}ms` : ""}` : formatLastSeen(presence?.last_seen_unix)]
+            ? [peer, osName(ctx.peer.record.os), online ? `${presence?.path ? pathLabel(presence.path) : "online"}${presence?.rtt_ms !== undefined ? ` · ${presence.rtt_ms.toFixed(0)}ms` : ""}` : formatLastSeen(presence?.last_seen_unix)]
                 .filter(Boolean)
                 .join(" · ")
             : "Select a paired device in the sidebar."
@@ -302,7 +317,7 @@ export function Control({ ctx }: { ctx: Ctx }) {
           Send folder
         </Btn>
         <Btn icon="upload_file" look="primary" disabled={!online} onClick={ctx.pickAndSend}>
-          Drop file
+          Send file
         </Btn>
       </PageHead>
 
@@ -355,7 +370,7 @@ export function Control({ ctx }: { ctx: Ctx }) {
                   <span className="badge pill">
                     <span className={`dot ${online ? "on" : ""}`} />
                     {online
-                      ? `${presence?.path ?? "online"}${presence?.rtt_ms !== undefined ? ` · ${presence.rtt_ms.toFixed(0)}ms` : ""}`
+                      ? `${presence?.path ? pathLabel(presence.path) : "online"}${presence?.rtt_ms !== undefined ? ` · ${presence.rtt_ms.toFixed(0)}ms` : ""}`
                       : formatLastSeen(presence?.last_seen_unix)}
                   </span>
                   {stats.data?.battery_percent !== null && stats.data?.battery_percent !== undefined && (
@@ -370,7 +385,7 @@ export function Control({ ctx }: { ctx: Ctx }) {
                       disabled={!hasWol}
                       onClick={() => void wakeOfflinePeer()}
                     >
-                      {hasWol ? "Wake PC (WoL)" : "Wake PC (connect once first)"}
+                      {hasWol ? "Wake it up" : "Wake it up (connect once first)"}
                     </Btn>
                   )}
                 </div>
@@ -581,7 +596,7 @@ export function Control({ ctx }: { ctx: Ctx }) {
                     </button>
                     <button type="button" className="qa-tile" onClick={() => ctx.go("terminal")}>
                       <Icon name="terminal" size={20} className="accent" />
-                      <span className="qa-label">Terminal & SSH</span>
+                      <span className="qa-label">Terminal</span>
                     </button>
                   </div>
                 )}
@@ -665,7 +680,7 @@ export function Control({ ctx }: { ctx: Ctx }) {
                     </div>
                     {online && pc ? (
                       <>
-                        <div className="row">
+                        <div className="segmented" role="group" aria-label="Sound mode">
                           <Btn
                             look={pc.ring_mode === "normal" ? "sm primary" : "sm"}
                             onClick={() => void setPhoneCtrl("ring_mode", 2, "Phone set to Normal")}
@@ -684,12 +699,14 @@ export function Control({ ctx }: { ctx: Ctx }) {
                           >
                             Silent
                           </Btn>
+                        </div>
+                        <div className="row">
                           <Btn
                             icon="do_not_disturb"
                             look={pc.dnd ? "sm primary" : "sm"}
-                            onClick={() => void setPhoneCtrl("dnd", pc.dnd ? 0 : 1, pc.dnd ? "DND off" : "DND on")}
+                            onClick={() => void setPhoneCtrl("dnd", pc.dnd ? 0 : 1, pc.dnd ? "Do not disturb is off" : "Do not disturb is on")}
                           >
-                            DND
+                            Do not disturb
                           </Btn>
                           {pc.can_control_flashlight && (
                             <Btn
@@ -699,28 +716,16 @@ export function Control({ ctx }: { ctx: Ctx }) {
                                 void setPhoneCtrl("flashlight", pc.flashlight ? 0 : 1, pc.flashlight ? "Flashlight off" : "Flashlight on")
                               }
                             >
-                              Torch
+                              Flashlight
                             </Btn>
                           )}
                         </div>
-                        <label className="stack" style={{ gap: 4 }}>
-                          <div className="between">
-                            <span className="sub">Media volume</span>
-                            <span className="mono sub">{`${pc.media_volume}%`}</span>
-                          </div>
-                          <input
-                            type="range"
-                            min={0}
-                            max={100}
-                            value={pc.media_volume}
-                            onChange={(e) => void setPhoneCtrl("media_volume", Number(e.target.value), `Phone volume ${e.target.value}%`)}
-                          />
-                        </label>
+                        <Slider label="Media volume" value={pc.media_volume} onCommit={setPhoneVolume} />
                       </>
                     ) : online ? (
                       <Skeleton width="100%" height={36} />
                     ) : (
-                      <span className="sub">Connect your phone to toggle DND, ringer, flashlight, and volume.</span>
+                      <span className="sub">Sound, flashlight and volume appear here when the phone is connected.</span>
                     )}
                   </section>
 
@@ -771,7 +776,7 @@ export function Control({ ctx }: { ctx: Ctx }) {
                     ))}
                   </div>
                 ) : (
-                  <span className="sub">{`Send quick notes or links directly between this PC and ${peer}.`}</span>
+                  <span className="sub">{`Notes and links between this PC and ${peer}.`}</span>
                 )}
                 <form className="row nowrap" onSubmit={sendChat}>
                   <input
@@ -788,13 +793,13 @@ export function Control({ ctx }: { ctx: Ctx }) {
               </section>
 
               <section className="card">
-                <h2>Handoff & notify</h2>
+                <h2>{`Send to ${peer}`}</h2>
                 <form className="row nowrap" onSubmit={openUrl}>
                   <input
                     className="field"
                     type="url"
                     disabled={!online}
-                    placeholder="Open https://... on peer"
+                    placeholder="Paste a link to open there"
                     value={url}
                     onChange={(e) => setUrl(e.target.value)}
                   />
@@ -908,7 +913,7 @@ export function Monitor({ ctx }: { ctx: Ctx }) {
   const s = stats.data && readStats(stats.data);
   return (
     <>
-      <PageHead title="System Monitor" sub={`Live stats and engine capabilities · ${peerLine(ctx)}`}>
+      <PageHead title="System" sub={peerLine(ctx)}>
         <Btn
           icon="refresh"
           disabled={!ctx.online || stats.loading}
@@ -917,7 +922,7 @@ export function Monitor({ ctx }: { ctx: Ctx }) {
             void caps.reload();
           }}
         >
-          {stats.loading ? "Refreshing..." : "Refresh metrics"}
+          {stats.loading ? "Refreshing..." : "Refresh"}
         </Btn>
       </PageHead>
 
@@ -934,14 +939,14 @@ export function Monitor({ ctx }: { ctx: Ctx }) {
             <div className="cols cards">
               <section className="card">
                 <div className="between">
-                  <h3>Host & engine</h3>
+                  <h3>Device</h3>
                   <Icon name="dns" className="accent" />
                 </div>
                 <div className="stack" style={{ gap: 4 }}>
                   {[
-                    ["Hostname", stats.data.hostname],
+                    ["Name", stats.data.hostname],
                     ["Operating system", stats.data.os],
-                    ["Engine version", caps.data ? `v${caps.data.version}` : "..."],
+                    ["Koyuki version", caps.data ? `v${caps.data.version}` : "..."],
                   ].map(([label, value]) => (
                     <div className="between" key={label}>
                       <span className="sub">{label}</span>
@@ -957,10 +962,10 @@ export function Monitor({ ctx }: { ctx: Ctx }) {
                     : "Device runtime"
                   : "Average over all cores"}
               </Gauge>
-              <Gauge title="RAM usage" value={s.ram} meter={s.ramUsed}>
+              <Gauge title="Memory" value={s.ram} meter={s.ramUsed}>
                 {`${s.ramUsed}% in use · ${s.ramFree} GB available`}
               </Gauge>
-              <Gauge title="Disk capacity" value={`${s.disk} free`} tone={s.diskTone} meter={s.diskUsed}>
+              <Gauge title="Disk" value={`${s.disk} free`} tone={s.diskTone} meter={s.diskUsed}>
                 {`${s.diskUsed}% used on the system drive`}
               </Gauge>
               {stats.data.battery_percent !== null && (
@@ -969,7 +974,7 @@ export function Monitor({ ctx }: { ctx: Ctx }) {
                 </Gauge>
               )}
               {s.gpu && (
-                <Gauge title="GPU (nvidia-smi)" value={`${s.gpu.use}%`} tone="info" meter={s.gpu.use}>
+                <Gauge title="Graphics" value={`${s.gpu.use}%`} tone="info" meter={s.gpu.use}>
                   {`${s.gpu.name} · ${s.gpu.temp}°C`}
                 </Gauge>
               )}
@@ -977,18 +982,17 @@ export function Monitor({ ctx }: { ctx: Ctx }) {
           )}
 
           <section className="card">
-            <div className="between">
-              <h2>Engine capabilities</h2>
-              {caps.data && <span className={`mono ${caps.data.can_unlock ? "t-ok" : "sub"}`}>{`can_unlock: ${caps.data.can_unlock}`}</span>}
-            </div>
-            <Status load={caps} what="capabilities" empty={false} />
-            <div className="row">
-              {caps.data?.features.map((feature) => (
-                <span className="badge mono" key={feature}>
-                  {feature}
-                </span>
-              ))}
-            </div>
+            <details>
+              <summary>{`What ${ctx.name} supports`}</summary>
+              <Status load={caps} what="its features" empty={false} />
+              <div className="row">
+                {caps.data?.features.map((feature) => (
+                  <span className="badge" key={feature}>
+                    {feature.replace(/_/g, " ")}
+                  </span>
+                ))}
+              </div>
+            </details>
           </section>
         </>
       )}
@@ -1070,31 +1074,14 @@ export function Applications({ ctx }: { ctx: Ctx }) {
     return (
       <>
         <PageHead
-          title="Apps & Phone Mirror"
-          sub={`Standard mirror works without USB debugging · scrcpy opens single app windows · ${peerLine(ctx)}`}
+          title="Apps and screen"
+          sub={peerLine(ctx)}
         >
-          <Btn icon="smartphone" look="primary" disabled={!ctx.online} onClick={ctx.openPhoneMirror}>
-            Mirror Screen (No USB)
-          </Btn>
-          <select
-            className="field sm"
-            aria-label="Mirror quality"
-            style={{ width: "auto", flex: "none" }}
-            value={lowQuality ? "low" : "auto"}
-            onChange={(e) => setLowQuality(e.target.value === "low")}
-          >
-            <option value="auto">ADB: Auto quality</option>
-            <option value="low">ADB: Low bandwidth</option>
-          </select>
           <Btn icon="refresh" disabled={!ctx.online || phoneApps.loading} onClick={phoneApps.reload}>
             Refresh
           </Btn>
-          <Btn
-            icon="screenshot_monitor"
-            disabled={!ctx.online || starting !== null}
-            onClick={() => void openMirror(null)}
-          >
-            {starting === "__screen__" ? "Connecting..." : "ADB scrcpy"}
+          <Btn icon="smartphone" look="primary" disabled={!ctx.online} onClick={ctx.openPhoneMirror}>
+            Show phone screen
           </Btn>
         </PageHead>
 
@@ -1109,10 +1096,51 @@ export function Applications({ ctx }: { ctx: Ctx }) {
               </div>
             )}
 
+            {hasAdbTunnel && (
+              <section className="card">
+                <div className="between" style={{ flexWrap: "wrap" }}>
+                  <div>
+                    <h2>Separate app windows</h2>
+                    <p className="sub">Click an app below to open it in its own window. This needs USB debugging; Show phone screen does not.</p>
+                  </div>
+                  <div className="row">
+                    <select
+                      className="field sm"
+                      aria-label="Picture quality"
+                      style={{ width: "auto", flex: "none" }}
+                      value={lowQuality ? "low" : "auto"}
+                      onChange={(e) => setLowQuality(e.target.value === "low")}
+                    >
+                      <option value="auto">Normal quality</option>
+                      <option value="low">Slow connection</option>
+                    </select>
+                    <Btn
+                      icon="screenshot_monitor"
+                      disabled={starting !== null}
+                      onClick={() => void openMirror(null)}
+                    >
+                      {starting === "__screen__" ? "Connecting..." : "Whole screen"}
+                    </Btn>
+                  </div>
+                </div>
+                <details open={mirrorError !== null}>
+                  <summary>How to set it up (again after every phone restart)</summary>
+                  <ol className="steps">
+                    <li>On the phone, turn on USB debugging in Developer options.</li>
+                    <li>In Koyuki Lynk on the phone, open More and turn on Apps in their own window.</li>
+                    <li>
+                      Connect the phone with a USB cable once and run <code className="mono accent">adb tcpip 5555</code> on this PC.
+                    </li>
+                    <li>Unplug the cable and click an app.</li>
+                  </ol>
+                </details>
+              </section>
+            )}
+
             {peerMirrors.length > 0 && (
               <section className="card">
                 <div className="between">
-                  <h2>Active mirror windows</h2>
+                  <h2>Open windows</h2>
                   <span className="sub">{`${peerMirrors.length} running`}</span>
                 </div>
                 <div className="list">
@@ -1121,9 +1149,9 @@ export function Applications({ ctx }: { ctx: Ctx }) {
                       <div className="truncate">
                         <div className="row">
                           <h3>{m.label}</h3>
-                          {m.low && <span className="badge soft">low</span>}
+                          {m.low && <span className="badge soft">Slow connection</span>}
                         </div>
-                        <span className="mono sub">{`127.0.0.1:${m.port}${m.app ? ` · ${m.app}` : ""}`}</span>
+                        <span className="sub truncate">{m.app ?? "Whole screen"}</span>
                       </div>
                       <Btn icon="stop" look="md danger" onClick={() => void stopMirror(m)}>
                         Stop
@@ -1199,9 +1227,9 @@ export function Applications({ ctx }: { ctx: Ctx }) {
 
   return (
     <>
-      <PageHead title="Applications" sub={`Only aliases from bridge-apps.json on the peer can be started · ${peerLine(ctx)}`}>
+      <PageHead title="Apps" sub={peerLine(ctx)}>
         <Btn icon="refresh" disabled={!ctx.online || apps.loading} onClick={apps.reload}>
-          Refresh apps
+          Refresh
         </Btn>
       </PageHead>
       {!ctx.online ? (
@@ -1216,7 +1244,7 @@ export function Applications({ ctx }: { ctx: Ctx }) {
                 </span>
                 <div className="truncate">
                   <h3 className="truncate">{alias[0].toUpperCase() + alias.slice(1)}</h3>
-                  <div className="mono sub truncate">{`alias: ${alias}`}</div>
+                  <div className="sub truncate">{`On ${peer}`}</div>
                 </div>
               </div>
               <Btn look="primary block" onClick={() => run("launch_app", { peer, alias }, `Launched ${alias} on ${peer}`)}>

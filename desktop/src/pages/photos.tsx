@@ -46,7 +46,8 @@ function PhotoTile({
       }).catch(() => {
         if (alive) setFailed(true);
       });
-    });
+      // Starts a little before the tile scrolls into view.
+    }, { rootMargin: "300px" });
     observer.observe(tile.current!);
     return () => {
       alive = false;
@@ -60,12 +61,15 @@ function PhotoTile({
         {src ? (
           <img src={src} alt="" />
         ) : failed ? (
-          <span className="sub">No preview</span>
+          <span className="photo-none">
+            <Icon name="photo_library" size={22} />
+            {name.split(".").pop()?.toUpperCase()}
+          </span>
         ) : (
           <Skeleton width="100%" height="100%" radius={0} />
         )}
       </span>
-      <span className="mono truncate">{name}</span>
+      <span className="truncate">{name}</span>
       <span className="sub truncate">{`${formatTime(photo.modified_unix * 1000)} · ${formatBytes(photo.size)}`}</span>
     </button>
   );
@@ -139,7 +143,7 @@ function PhotoLightbox({
     }
   };
 
-  const displaySrc = fullSrc || (index === index ? initialThumb : "");
+  const displaySrc = fullSrc || initialThumb;
   const copyPhoto = async () => {
     if (!displaySrc) return;
     await ctx.run("copy_image_to_clipboard", { dataUrl: displaySrc }, `Copied ${photo.name} to clipboard`);
@@ -153,7 +157,7 @@ function PhotoLightbox({
             <h3 className="truncate">{photo.name}</h3>
             <span className="sub">
               {[
-                photo.album && `Folder: ${photo.album}`,
+                photo.album && photo.album,
                 formatTime(photo.modified_unix * 1000),
                 formatBytes(photo.size),
                 `${index + 1} / ${photos.length}`,
@@ -188,7 +192,7 @@ function PhotoLightbox({
           )}
           {loading && (
             <span className="badge soft" style={{ position: "absolute", bottom: 12, right: 12 }}>
-              Loading full resolution...
+              Loading full size...
             </span>
           )}
           {index < photos.length - 1 && (
@@ -264,7 +268,7 @@ export function Photos({ ctx }: { ctx: Ctx }) {
     <>
       <PageHead
         title="Photos"
-        sub={`${ctx.isPhone ? "Browse phone gallery by folder" : "Pictures & backed-up photos"} · ${peerLine(ctx)}`}
+        sub={`${ctx.isPhone ? "Gallery" : "Pictures and backed-up photos"} · ${peerLine(ctx)}`}
       >
         <Btn
           icon="refresh"
@@ -282,14 +286,8 @@ export function Photos({ ctx }: { ctx: Ctx }) {
         <Offline ctx={ctx} />
       ) : (
         <>
-          <section className="card" style={{ gap: 10 }}>
-            <div className="between">
-              <span className="sub">Folders</span>
-              {albums.data && albums.data.length > 0 && (
-                <span className="mono sub">{`${albums.data.length} albums`}</span>
-              )}
-            </div>
-            <div className="chips">
+          <nav aria-label="Albums">
+            <div className="chips line">
               <button
                 type="button"
                 className={`chip ${album === "All" ? "active" : ""}`}
@@ -308,12 +306,12 @@ export function Photos({ ctx }: { ctx: Ctx }) {
                 </button>
               ))}
             </div>
-          </section>
+          </nav>
 
           <section className="card flush">
             <div className="between">
               <h2>{album === "All" ? "All photos" : album}</h2>
-              <span className="sub">Click any photo to preview, navigate, or save</span>
+              <span className="sub">{shown.length ? `${shown.length}${atEnd ? "" : "+"} photos` : ""}</span>
             </div>
             {photos.loading && shown.length === 0 ? (
               <div className="photos">

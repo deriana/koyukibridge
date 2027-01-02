@@ -10,7 +10,7 @@ type FilterKind = "all" | "files" | "photo" | "chat" | "url" | "clipboard" | "ac
 
 const FILTERS: { id: FilterKind; label: string }[] = [
   { id: "all", label: "All" },
-  { id: "files", label: "Files & Folders" },
+  { id: "files", label: "Files" },
   { id: "photo", label: "Photos" },
   { id: "chat", label: "Chat" },
   { id: "url", label: "Links" },
@@ -130,7 +130,7 @@ export function Timeline({ ctx }: { ctx: Ctx }) {
 
   const clearEverything = async () => {
     const ok = await confirm(
-      "Clear EVERYTHING on this PC (Timeline, Device Chat, Clipboard history including pinned, and Mirrored Notifications)? Paired devices and settings are kept.",
+      "Clear everything on this PC (Timeline, Device Chat, Clipboard history including pinned, and Mirrored Notifications)? Paired devices and settings are kept.",
       {
         title: "Clear everything",
         kind: "warning",
@@ -249,19 +249,9 @@ export function Timeline({ ctx }: { ctx: Ctx }) {
                     }}
                   >
                     <div className="row nowrap truncate" style={{ flex: 1, gap: 10 }}>
-                      <div
-                        style={{
-                          width: 34,
-                          height: 34,
-                          borderRadius: 9,
-                          background: "var(--surface-2, rgba(173,198,255,0.08))",
-                          display: "grid",
-                          placeItems: "center",
-                          flex: "none",
-                        }}
-                      >
-                        <Icon name={timelineIcon(item.kind)} size={18} className="accent" />
-                      </div>
+                      <span className="icon-box" style={{ width: 34, height: 34 }}>
+                        <Icon name={timelineIcon(item.kind)} size={18} />
+                      </span>
                       <div className="stack truncate" style={{ flex: 1, gap: 2 }}>
                         <div className="row tight nowrap truncate">
                           <Icon

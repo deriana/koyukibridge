@@ -42,18 +42,21 @@ export function PhoneMirrorModal({
   const dragStartRef = useRef<{ x: number; y: number; at: number } | null>(null);
   const gotKeyRef = useRef(false);
 
-  const [quality, setQuality] = useState<"native" | "1080p" | "720p" | "540p" | "480p">("1080p");
+  const [quality, setQuality] = useState<"native" | "1080p" | "720p" | "540p" | "480p">("720p");
   const [status, setStatus] = useState("Waiting for screen share approval on phone...");
   const [error, setError] = useState<string | null>(null);
+  const [inputError, setInputError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [dims, setDims] = useState({ w: 720, h: 1280 });
   const [typeText, setTypeText] = useState("");
   const [copiedHint, setCopiedHint] = useState(false);
 
   useEffect(() => {
     let alive = true;
+    let restartedAt = 0;
     gotKeyRef.current = false;
     setError(null);
-    setStatus("Approve the screen share prompt on your phone...");
+    setStatus("Unlock your phone and approve the screen share. If nothing pops up, open the notification.");
 
     const initDecoder = (w: number, h: number) => {
       try {
@@ -70,8 +73,10 @@ export function PhoneMirrorModal({
           const canvas = canvasRef.current;
           if (canvas) {
             if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+              // It changes when the phone is turned around.
               canvas.width = frame.displayWidth;
               canvas.height = frame.displayHeight;
+              setDims({ w: frame.displayWidth, h: frame.displayHeight });
             }
             const ctx = canvas.getContext("2d");
             ctx?.drawImage(frame, 0, 0);
@@ -79,11 +84,16 @@ export function PhoneMirrorModal({
           frame.close();
         },
         error: (err) => {
-          setError(`Video decode error: ${err.message}`);
+          // A broken frame ends this decoder; the next key frame comes within a second.
+          if (!alive) return;
+          if (Date.now() - restartedAt < 3000) return setError(`Video decode error: ${err.message}`);
+          restartedAt = Date.now();
+          gotKeyRef.current = false;
+          initDecoder(w, h);
         },
       });
       dec.configure({
-        codec: "avc1.42E01F",
+        codec: "avc1.42E033",
         codedWidth: w,
         codedHeight: h,
         optimizeForLatency: true,
@@ -158,7 +168,7 @@ export function PhoneMirrorModal({
       }
       decoderRef.current = null;
     };
-  }, [peer, quality]);
+  }, [peer, quality, attempt]);
 
   const toNorm = (e: MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -171,7 +181,10 @@ export function PhoneMirrorModal({
   };
 
   const sendInput = (payload: Record<string, unknown>) => {
-    void invoke("send_phone_input", { peer, ...payload }).catch(() => {});
+    invoke("send_phone_input", { peer, ...payload }).then(
+      () => setInputError(null),
+      (err) => setInputError(String(err)),
+    );
   };
 
   const onMouseDown = (e: MouseEvent<HTMLCanvasElement>) => {
@@ -232,7 +245,7 @@ export function PhoneMirrorModal({
           <div className="row">
             <Icon name="smartphone" className="accent" />
             <div>
-              <h3>{`${peer} · Standard Mirror (No USB)`}</h3>
+              <h3>{`Screen of ${peer}`}</h3>
               <span className="sub">{`${dims.w}×${dims.h} · Click to tap, drag to swipe, wheel to scroll`}</span>
             </div>
           </div>
@@ -270,12 +283,24 @@ export function PhoneMirrorModal({
           />
           {(status || error) && (
             <div className="mirror-overlay">
-              <p className={error ? "t-err" : "sub"}>{error ?? status}</p>
+              <div className="stack" style={{ alignItems: "center", gap: 12 }}>
+                <p className={error ? "t-err" : "sub"}>{error ?? status}</p>
+                {(error || status.includes("ended")) && (
+                  <Btn icon="refresh" look="primary" onClick={() => setAttempt((n) => n + 1)}>
+                    Try again
+                  </Btn>
+                )}
+              </div>
             </div>
           )}
         </div>
 
         <div className="mirror-controls">
+          {inputError && (
+            <p className="sub t-warn" role="alert">
+              {inputError}
+            </p>
+          )}
           <div className="row tight">
             <Btn icon="arrow_back" look="sm" onClick={() => sendInput({ action: "back" })}>
               Back

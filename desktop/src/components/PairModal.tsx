@@ -2,8 +2,9 @@
 // 1. Show QR Code & 6-Digit LAN Code (for pairing a Phone via QR or a Laptop/PC via 6-digit code)
 // 2. Connect to a Device: Nearby auto-discovery on Wi-Fi (6-digit PIN confirm) + 6-digit code + koyuki1: fallback
 import { useCallback, useEffect, useState } from "react";
-import type { FormEvent } from "react";
+import type { FormEvent, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import QRCode from "qrcode";
 import { Btn, Icon, deviceIcon } from "../ui";
 
@@ -20,6 +21,15 @@ interface NearbyDevice {
   device_kind: string;
   addr: string;
   tcp_port: number;
+  has_code: boolean;
+}
+
+/** A pair request that we sent, with the PIN once both devices know it. */
+interface Outgoing {
+  name: string;
+  pin?: string;
+  /** Set when the other device accepted. Pairing goes on only after the user compared the PIN. */
+  offer?: { node_id: string; ticket: string };
 }
 
 export interface PendingPairRequest {
@@ -27,25 +37,23 @@ export interface PendingPairRequest {
   from_node_id: string;
   from_name: string;
   from_os: string;
+  /** Empty when the other device typed our 6-digit code. */
   pin: string;
   remote_addr: string;
   expires_at_ms: number;
 }
 
-const fmt6 = (code: string) => (code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code);
-
-function randomPin(): string {
-  const arr = new Uint32Array(1);
-  crypto.getRandomValues(arr);
-  return String(arr[0] % 1_000_000).padStart(6, "0");
-}
+export const fmt6 = (code: string) => (code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code);
 
 export function PairModal({
+  requests,
   pairedNodeIds,
   onPaired,
   onNotify,
   onClose,
 }: {
+  /** Incoming pair requests: this window covers the page that shows them otherwise. */
+  requests: ReactNode;
   pairedNodeIds: Set<string>;
   onPaired: () => void;
   onNotify: (kind: "ok" | "err" | "info", text: string) => void;
@@ -60,7 +68,7 @@ export function PairModal({
 
   const [nearby, setNearby] = useState<NearbyDevice[]>([]);
   const [scanning, setScanning] = useState(false);
-  const [waitingPin, setWaitingPin] = useState<{ name: string; pin: string } | null>(null);
+  const [outgoing, setOutgoing] = useState<Outgoing | null>(null);
   const [codeInput, setCodeInput] = useState("");
   const [joiningCode, setJoiningCode] = useState(false);
   const [showManualTicket, setShowManualTicket] = useState(false);
@@ -127,21 +135,30 @@ export function PairModal({
   };
 
   const pairNearby = async (dev: NearbyDevice) => {
-    const pin = randomPin();
-    setWaitingPin({ name: dev.name, pin });
+    setOutgoing({ name: dev.name });
+    const stop = await listen<string>("pair-pin", (e) =>
+      setOutgoing((now) => now && { ...now, pin: e.payload }),
+    );
     try {
-      const peerName = await invoke<string>("pair_request_nearby", {
-        addr: dev.addr,
-        tcpPort: dev.tcp_port,
-        pin,
-      });
+      const offer = await invoke<Outgoing["offer"]>("pair_request_nearby", { device: dev });
+      setOutgoing((now) => now && { ...now, offer });
+    } catch (err) {
+      onNotify("err", String(err));
+      setOutgoing(null);
+    } finally {
+      stop();
+    }
+  };
+
+  const confirmOffer = async (offer: NonNullable<Outgoing["offer"]>) => {
+    setOutgoing(null);
+    try {
+      const peerName = await invoke<string>("pair_join_ticket", { ticket: offer.ticket, nodeId: offer.node_id });
       onNotify("ok", `Paired with ${peerName}`);
       onPaired();
       onClose();
     } catch (err) {
       onNotify("err", String(err));
-    } finally {
-      setWaitingPin(null);
     }
   };
 
@@ -180,6 +197,7 @@ export function PairModal({
 
   const mm = Math.floor(secsLeft / 60);
   const ss = String(secsLeft % 60).padStart(2, "0");
+  const expired = session !== null && session.expires_at_ms <= Date.now();
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -207,6 +225,8 @@ export function PairModal({
           </Btn>
         </div>
 
+        {requests}
+
         <div className="chips">
           <button
             type="button"
@@ -226,7 +246,7 @@ export function PairModal({
 
         {mode === "invite" ? (
           <div className="stack" style={{ gap: 14, alignItems: "center", textAlign: "center" }}>
-            {qrUrl ? (
+            {qrUrl && !expired ? (
               <div
                 style={{
                   background: "#FFFFFF",
@@ -240,13 +260,15 @@ export function PairModal({
               </div>
             ) : (
               <div className="tile" style={{ width: 224, height: 224, justifyContent: "center", alignItems: "center" }}>
-                <span className="sub">{creating ? "Generating QR..." : "Unavailable"}</span>
+                <span className="sub">
+                  {creating ? "Generating QR..." : expired ? "This code has expired. Press New code." : "Unavailable"}
+                </span>
               </div>
             )}
 
             <div className="stack" style={{ gap: 4, alignItems: "center" }}>
-              <span className="sub">Scan QR with Koyuki Mobile, or enter this code on a Laptop/PC on the same Wi-Fi</span>
-              {session && (
+              <span className="sub">Scan this with Koyuki Lynk on your phone, or enter the code on another PC on the same Wi-Fi</span>
+              {session && !expired && (
                 <div
                   className="mono accent"
                   style={{
@@ -268,13 +290,13 @@ export function PairModal({
                 <Btn icon="refresh" look="sm" disabled={creating} onClick={() => void createSession()}>
                   New code
                 </Btn>
-                <Btn icon="content_copy" look="sm" disabled={!session} onClick={copyTicket}>
+                <Btn icon="content_copy" look="sm" disabled={!session || expired} onClick={copyTicket}>
                   Copy ticket
                 </Btn>
               </div>
             </div>
 
-            {session && (
+            {session && !expired && (
               <div style={{ width: "100%", textAlign: "left" }}>
                 <button
                   type="button"
@@ -293,16 +315,30 @@ export function PairModal({
           </div>
         ) : (
           <div className="stack" style={{ gap: 14 }}>
-            {waitingPin && (
+            {outgoing && (
               <div className="tile" style={{ borderColor: "var(--accent)", gap: 6, padding: 14 }}>
                 <div className="between">
-                  <strong>{`Waiting for ${waitingPin.name} to accept...`}</strong>
-                  <span className="badge soft">Confirm on other device</span>
+                  <strong>
+                    {outgoing.offer
+                      ? `${outgoing.name} accepted. Is the code the same there?`
+                      : `Waiting for ${outgoing.name} to accept...`}
+                  </strong>
+                  {!outgoing.offer && <span className="badge soft">Confirm on other device</span>}
                 </div>
-                <span className="sub">Make sure this verification code matches on both screens:</span>
+                <span className="sub">Continue only if both screens show this code:</span>
                 <div className="mono accent" style={{ fontSize: 26, fontWeight: 700, letterSpacing: "0.14em" }}>
-                  {fmt6(waitingPin.pin)}
+                  {outgoing.pin ? fmt6(outgoing.pin) : "..."}
                 </div>
+                {outgoing.offer && (
+                  <div className="row tight">
+                    <Btn icon="check_circle" look="primary" onClick={() => void confirmOffer(outgoing.offer!)}>
+                      Same code, pair
+                    </Btn>
+                    <Btn icon="close" look="danger" onClick={() => setOutgoing(null)}>
+                      Different, cancel
+                    </Btn>
+                  </div>
+                )}
               </div>
             )}
 
@@ -318,7 +354,7 @@ export function PairModal({
                   <span className="sub">
                     {scanning
                       ? "Looking for Koyuki devices on your Wi-Fi..."
-                      : "No nearby Koyuki devices found yet. Make sure Koyuki Bridge is open on the other device on the same Wi-Fi."}
+                      : "No nearby Koyuki devices found yet. Make sure Koyuki Lynk is open on the other device on the same Wi-Fi."}
                   </span>
                 </div>
               ) : (
@@ -343,7 +379,7 @@ export function PairModal({
                       ) : (
                         <Btn
                           look="sm primary"
-                          disabled={waitingPin !== null}
+                          disabled={outgoing !== null}
                           onClick={() => void pairNearby(d)}
                         >
                           Pair

@@ -3,7 +3,7 @@ import type { ComponentType } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { IconName } from "./icons";
-import { PairModal } from "./components/PairModal";
+import { PairModal, fmt6 } from "./components/PairModal";
 import type { PendingPairRequest } from "./components/PairModal";
 import { PhoneMirrorModal } from "./components/PhoneMirrorModal";
 import { Deck } from "./pages/deck";
@@ -19,44 +19,44 @@ import { Btn, Icon, Skeleton, deviceIcon, formatBytes, inferDeviceKind } from ".
 
 const PHONE_NAV: { group: string; items: { id: TabId; label: string; icon: IconName }[] }[] = [
   {
-    group: "PHONE",
+    group: "Phone",
     items: [
       { id: "control", label: "Home", icon: "home" },
       { id: "timeline", label: "Timeline", icon: "history" },
       { id: "notifications", label: "Notifications", icon: "notifications" },
       { id: "messages", label: "Messages", icon: "chat" },
       { id: "photos", label: "Photos", icon: "photo_library" },
-      { id: "files", label: "Files & Drop", icon: "folder_open" },
-      { id: "clipboard", label: "Clipboard & OTP", icon: "content_paste" },
-      { id: "apps", label: "Apps & Mirror", icon: "apps" },
+      { id: "files", label: "Files", icon: "folder_open" },
+      { id: "clipboard", label: "Clipboard", icon: "content_paste" },
+      { id: "apps", label: "Apps & Screen", icon: "apps" },
       { id: "deck", label: "Control Deck", icon: "grid_view" },
     ],
   },
-  { group: "PREFERENCES", items: [{ id: "settings", label: "Settings", icon: "settings" }] },
+  { group: "Preferences", items: [{ id: "settings", label: "Settings", icon: "settings" }] },
 ];
 
 const PC_NAV: { group: string; items: { id: TabId; label: string; icon: IconName }[] }[] = [
   {
-    group: "DEVICE",
+    group: "Device",
     items: [
       { id: "control", label: "Home", icon: "home" },
       { id: "timeline", label: "Timeline", icon: "history" },
-      { id: "files", label: "Files & Drop", icon: "folder_open" },
-      { id: "clipboard", label: "Clipboard & OTP", icon: "content_paste" },
-      { id: "screen", label: "Remote Screen", icon: "screenshot_monitor" },
+      { id: "files", label: "Files", icon: "folder_open" },
+      { id: "clipboard", label: "Clipboard", icon: "content_paste" },
+      { id: "screen", label: "Screen", icon: "screenshot_monitor" },
       { id: "photos", label: "Photos", icon: "photo_library" },
     ],
   },
   {
-    group: "SYSTEM",
+    group: "System",
     items: [
       { id: "monitor", label: "System Monitor", icon: "monitoring" },
       { id: "apps", label: "Applications", icon: "apps" },
-      { id: "terminal", label: "Terminal & SSH", icon: "terminal" },
+      { id: "terminal", label: "Terminal", icon: "terminal" },
       { id: "deck", label: "Control Deck", icon: "grid_view" },
     ],
   },
-  { group: "PREFERENCES", items: [{ id: "settings", label: "Settings", icon: "settings" }] },
+  { group: "Preferences", items: [{ id: "settings", label: "Settings", icon: "settings" }] },
 ];
 
 const PAGES: Record<TabId, ComponentType<{ ctx: Ctx }>> = {
@@ -280,6 +280,39 @@ export default function App() {
     },
     go: setTab,
   };
+  const pairRequests = incomingPairs.map((req) => (
+    <section className="card marked" key={req.id} role="alert">
+      <div className="between" style={{ flexWrap: "wrap", gap: 12 }}>
+        <div className="row" style={{ gap: 12 }}>
+          <Icon name="qr_code" size={22} className="accent" />
+          <div>
+            <h3>{`Pair request from ${req.from_name}`}</h3>
+            <div className="sub">
+              {`${req.from_os} · ${req.remote_addr} · `}
+              {req.pin ? (
+                <>
+                  Accept only if the other screen shows{" "}
+                  <strong className="mono accent" style={{ fontSize: 15, letterSpacing: "0.1em" }}>
+                    {fmt6(req.pin)}
+                  </strong>
+                </>
+              ) : (
+                "It knows your 6-digit code"
+              )}
+            </div>
+          </div>
+        </div>
+        <div className="row tight">
+          <Btn icon="check_circle" look="primary" onClick={() => void respondIncomingPair(req, true)}>
+            Accept
+          </Btn>
+          <Btn icon="close" look="danger" onClick={() => void respondIncomingPair(req, false)}>
+            Decline
+          </Btn>
+        </div>
+      </div>
+    </section>
+  ));
   const Page = PAGES[tab];
 
   return (
@@ -288,8 +321,8 @@ export default function App() {
         <div className="brand">
           <img src="/koyukibridge.svg" alt="" width={36} height={36} />
           <div>
-            <h3>Koyuki Bridge</h3>
-            <div className="mono sub">v0.4.0 local IPC</div>
+            <h3>Koyuki Lynk</h3>
+            <div className="sub">Version 0.4.0</div>
           </div>
         </div>
 
@@ -304,7 +337,7 @@ export default function App() {
             )}
             {peersLoaded && peers.length === 0 && (
               <div className="sub" style={{ padding: "4px" }}>
-                {ipcError ? "koyukid is not reachable." : "No paired devices yet. Click Pair device below."}
+                {ipcError ? "The Koyuki engine is not running." : "No paired devices yet. Click Pair device below."}
               </div>
             )}
             {peers.map((p) => {
@@ -359,7 +392,7 @@ export default function App() {
             Pair device
           </Btn>
           <Btn icon="refresh" look="block" onClick={loadPeers}>
-            Refresh peers
+            Refresh
           </Btn>
         </div>
       </aside>
@@ -368,35 +401,10 @@ export default function App() {
         {ipcError && (
           <div className="notice" role="alert">
             <Icon name="error" />
-            <span>{`Cannot reach koyukid: ${ipcError}`}</span>
+            <span>{`The Koyuki engine (koyukid) is not reachable: ${ipcError}`}</span>
           </div>
         )}
-        {incomingPairs.map((req) => (
-          <section className="card marked" key={req.id} role="alert">
-            <div className="between" style={{ flexWrap: "wrap", gap: 12 }}>
-              <div className="row" style={{ gap: 12 }}>
-                <Icon name="qr_code" size={22} className="accent" />
-                <div>
-                  <h3>{`Pair request from ${req.from_name}`}</h3>
-                  <div className="sub">
-                    {`${req.from_os} · ${req.remote_addr} · Verify PIN matches: `}
-                    <strong className="mono accent" style={{ fontSize: 15, letterSpacing: "0.1em" }}>
-                      {req.pin.length === 6 ? `${req.pin.slice(0, 3)} ${req.pin.slice(3)}` : req.pin}
-                    </strong>
-                  </div>
-                </div>
-              </div>
-              <div className="row tight">
-                <Btn icon="check_circle" look="primary" onClick={() => void respondIncomingPair(req, true)}>
-                  Accept
-                </Btn>
-                <Btn icon="close" look="danger" onClick={() => void respondIncomingPair(req, false)}>
-                  Decline
-                </Btn>
-              </div>
-            </div>
-          </section>
-        ))}
+        {!pairOpen && pairRequests}
         {activeCalls.map((call) => (
           <section className="card marked" key={`${call.from_node_id}:${call.key}`} role="alert">
             <div className="between" style={{ flexWrap: "wrap", gap: 12 }}>
@@ -420,13 +428,15 @@ export default function App() {
             </div>
           </section>
         ))}
-        <Page ctx={ctx} />
+        {/* Another device starts the page afresh: its folder, filters and drafts are not this one's. */}
+        <Page key={`${tab}:${peer?.record.node_id ?? ""}`} ctx={ctx} />
       </main>
 
       {mirrorPeer && <PhoneMirrorModal peer={mirrorPeer} onClose={() => setMirrorPeer(null)} />}
 
       {pairOpen && (
         <PairModal
+          requests={pairRequests}
           pairedNodeIds={new Set(peers.map((p) => p.record.node_id))}
           onPaired={() => void loadPeers()}
           onNotify={notify}
