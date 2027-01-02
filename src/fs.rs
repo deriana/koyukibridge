@@ -43,7 +43,8 @@ pub enum FsCommand {
     List {
         request_id: String,
         reply_channel: String,
-        #[serde(default)]
+        // Android reads a null as the text "null".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
     Pull {
@@ -857,6 +858,12 @@ mod tests {
 
     #[test]
     fn listing_is_a_plain_list_or_the_reason_it_failed() {
+        let top = FsCommand::List {
+            request_id: "r".into(),
+            reply_channel: "koyuki.fs.r".into(),
+            path: None,
+        };
+        assert!(!serde_json::to_string(&top).unwrap().contains("path"));
         // The phone writes the same two shapes by hand (`PhoneFiles.kt`).
         let list = r#"[{"name":"KoyukiDrop","is_dir":true,"size":0,"modified_unix":0}]"#;
         match serde_json::from_str(list).unwrap() {
