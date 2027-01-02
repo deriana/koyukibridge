@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -19,8 +20,13 @@ pub struct BridgeSettings {
     pub auto_backup_peer: Option<String>,
     pub theme_sync: bool,
     pub scrcpy_dir: Option<PathBuf>,
+    /// Optional custom display name for this PC/laptop (reported to paired peers).
+    pub device_name: Option<String>,
     /// Optional form-factor override for device preview (`"laptop"` or `"desktop"`).
     pub device_kind: Option<String>,
+    /// Custom display nicknames for paired peers, keyed by `node_id`.
+    #[serde(default)]
+    pub peer_aliases: HashMap<String, String>,
 }
 
 impl Default for BridgeSettings {
@@ -38,7 +44,9 @@ impl Default for BridgeSettings {
             auto_backup_peer: None,
             theme_sync: true,
             scrcpy_dir: None,
+            device_name: None,
             device_kind: None,
+            peer_aliases: HashMap::new(),
         }
     }
 }
@@ -104,6 +112,10 @@ pub fn apply_setting_kv(settings: &mut BridgeSettings, key: &str, value: &str) -
                 Some(PathBuf::from(v))
             };
         }
+        "device_name" => {
+            let clean: String = value.trim().chars().take(64).collect();
+            settings.device_name = if clean.is_empty() { None } else { Some(clean) };
+        }
         "device_kind" => {
             let v = value.trim().to_ascii_lowercase();
             settings.device_kind = match v.as_str() {
@@ -115,6 +127,18 @@ pub fn apply_setting_kv(settings: &mut BridgeSettings, key: &str, value: &str) -
                     ));
                 }
             };
+        }
+        other if other.starts_with("peer_alias:") => {
+            let node_id = other.trim_start_matches("peer_alias:").trim();
+            if node_id.is_empty() {
+                return Err(anyhow::anyhow!("peer_alias key requires a node_id"));
+            }
+            let clean: String = value.trim().chars().take(64).collect();
+            if clean.is_empty() {
+                settings.peer_aliases.remove(node_id);
+            } else {
+                settings.peer_aliases.insert(node_id.to_string(), clean);
+            }
         }
         other => return Err(anyhow::anyhow!("unknown config key '{other}'")),
     }
@@ -132,14 +156,20 @@ mod tests {
         let mut s = BridgeSettings::default();
         apply_setting_kv(&mut s, "auto_otp", "false").unwrap();
         apply_setting_kv(&mut s, "auto_backup_peer", "pc-win").unwrap();
+        apply_setting_kv(&mut s, "device_name", "My Gaming PC").unwrap();
+        apply_setting_kv(&mut s, "peer_alias:node123", "My Phone").unwrap();
         assert!(!s.auto_otp);
         assert_eq!(s.auto_backup_peer.as_deref(), Some("pc-win"));
+        assert_eq!(s.device_name.as_deref(), Some("My Gaming PC"));
+        assert_eq!(s.peer_aliases.get("node123").map(String::as_str), Some("My Phone"));
         assert!(apply_setting_kv(&mut s, "unknown_key", "1").is_err());
 
         save_settings_to(&path, &s).unwrap();
         let loaded = load_settings_from(&path);
         assert!(!loaded.auto_otp);
         assert_eq!(loaded.auto_backup_peer.as_deref(), Some("pc-win"));
+        assert_eq!(loaded.device_name.as_deref(), Some("My Gaming PC"));
+        assert_eq!(loaded.peer_aliases.get("node123").map(String::as_str), Some("My Phone"));
         let _ = std::fs::remove_file(&path);
     }
 }

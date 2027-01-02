@@ -183,7 +183,9 @@ export interface BridgeSettings {
   auto_backup_peer: string | null;
   theme_sync: boolean;
   scrcpy_dir: string | null;
+  device_name: string | null;
   device_kind: string | null;
+  peer_aliases: Record<string, string>;
 }
 
 export type AutomationRule = {
@@ -233,6 +235,8 @@ export interface Ctx {
   ipcError: string | null;
   settings: BridgeSettings | null;
   saveSetting: (key: keyof BridgeSettings, value: string) => void;
+  renamePeer: (nodeId: string, alias: string) => Promise<void>;
+  peerDisplayName: (peer: PeerView) => string;
   reloadSettings: () => void;
   notify: (kind: "ok" | "err" | "info", text: string) => void;
   /** Invoke a command and report how it went. Resolves to false when it failed. */

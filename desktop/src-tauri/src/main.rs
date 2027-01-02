@@ -845,6 +845,15 @@ fn set_setting(key: String, value: String) -> Result<BridgeSettings, String> {
     Ok(settings)
 }
 
+#[tauri::command]
+fn set_peer_alias(node_id: String, alias: String) -> Result<BridgeSettings, String> {
+    let path = default_config_path();
+    let mut settings = load_settings();
+    apply_setting_kv(&mut settings, &format!("peer_alias:{node_id}"), &alias).map_err(err_str)?;
+    save_settings_to(&path, &settings).map_err(err_str)?;
+    Ok(settings)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -917,6 +926,7 @@ fn main() {
             clear_clip,
             get_settings,
             set_setting,
+            set_peer_alias,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Koyuki Bridge desktop UI");

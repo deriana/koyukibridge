@@ -361,14 +361,22 @@ fn resolve_hostname(env_computername: Option<&str>, env_hostname: Option<&str>, 
 /// Collect a lightweight local system stats snapshot using built-in OS tools.
 pub fn collect_stats() -> Result<SysStats> {
     let gpu = query_nvidia_gpu();
+    let custom_name = crate::config::load_settings().device_name;
     let computername = std::env::var("COMPUTERNAME").ok();
     let env_host = std::env::var("HOSTNAME").ok();
     let etc_host = std::fs::read_to_string("/etc/hostname").ok();
-    let hostname = resolve_hostname(
-        computername.as_deref(),
-        env_host.as_deref(),
-        etc_host.as_deref(),
-    );
+    let hostname = custom_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            resolve_hostname(
+                computername.as_deref(),
+                env_host.as_deref(),
+                etc_host.as_deref(),
+            )
+        });
 
     #[cfg(target_os = "linux")]
     {

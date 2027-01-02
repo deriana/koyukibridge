@@ -1,4 +1,6 @@
 // Pages about this device: SSH tunnels, automation rules and settings.
+import { useEffect, useState } from "react";
+import type { FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import type { AutomationRule, BridgeSettings, Ctx, PeerView } from "../types";
@@ -241,6 +243,14 @@ export function Settings({ ctx }: { ctx: Ctx }) {
   const paths = useLoad(true, () => invoke<[string, string]>("get_paths"), []);
   const target = settings?.auto_backup_peer ?? "";
   const names = [...new Set([...ctx.peers.map((p) => p.record.name), target])].filter(Boolean);
+  const [deviceName, setDeviceName] = useState(settings?.device_name ?? "");
+  useEffect(() => {
+    setDeviceName(settings?.device_name ?? "");
+  }, [settings?.device_name]);
+  const saveDeviceName = (e: FormEvent) => {
+    e.preventDefault();
+    ctx.saveSetting("device_name", deviceName.trim());
+  };
   const clearAllData = async () => {
     const ok = await confirm(
       "Clear all local Timeline history, Device Chat messages, Clipboard history (including pinned), and Mirrored Notifications on this PC? Paired devices and settings are kept.",
@@ -266,6 +276,31 @@ export function Settings({ ctx }: { ctx: Ctx }) {
           <section className="card">
             <h2>General & notifications</h2>
             <div className="list">
+              <form className="field-label" onSubmit={saveDeviceName}>
+                This device name (device_name)
+                <div className="row nowrap">
+                  <input
+                    className="field"
+                    maxLength={64}
+                    placeholder="System hostname (auto)"
+                    value={deviceName}
+                    onChange={(e) => setDeviceName(e.target.value)}
+                  />
+                  <Btn type="submit" look="primary">
+                    Save
+                  </Btn>
+                  {settings.device_name && (
+                    <Btn
+                      onClick={() => {
+                        setDeviceName("");
+                        ctx.saveSetting("device_name", "");
+                      }}
+                    >
+                      Reset
+                    </Btn>
+                  )}
+                </div>
+              </form>
               <label className="field-label">
                 This device icon (device_kind)
                 <select

@@ -145,6 +145,19 @@ export default function App() {
     );
   };
 
+  const renamePeer: Ctx["renamePeer"] = async (nodeId, alias) => {
+    try {
+      const saved = await invoke<BridgeSettings>("set_peer_alias", { nodeId, alias });
+      setSettings(saved);
+      notify("ok", alias.trim() ? `Renamed device to ${alias.trim()}` : "Reset device name");
+    } catch (err) {
+      notify("err", `Could not rename device: ${err}`);
+    }
+  };
+
+  const peerDisplayName: Ctx["peerDisplayName"] = (p) =>
+    settings?.peer_aliases?.[p.record.node_id]?.trim() || p.record.name;
+
   const run: Ctx["run"] = async (command, args, done) => {
     try {
       await invoke(command, args);
@@ -224,6 +237,8 @@ export default function App() {
     ipcError,
     settings,
     saveSetting,
+    renamePeer,
+    peerDisplayName,
     reloadSettings,
     notify,
     run,
@@ -279,7 +294,7 @@ export default function App() {
                 >
                   <Icon name={deviceIcon(kind)} size={16} />
                   <span className={`dot ${online ? "on" : ""}`} aria-hidden="true" />
-                  <span className="truncate">{p.record.name}</span>
+                  <span className="truncate">{peerDisplayName(p)}</span>
                   <span className="mono">
                     {!online
                       ? "offline"

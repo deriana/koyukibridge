@@ -124,6 +124,8 @@ export function Control({ ctx }: { ctx: Ctx }) {
   const [body, setBody] = useState("");
   const [phoneText, setPhoneText] = useState("");
   const [chatText, setChatText] = useState("");
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState("");
   const [ringSound, setRingSound] = useState("default");
   const [ringing, setRinging] = useState(false);
   const ringTimer = useRef<number | null>(null);
@@ -185,6 +187,24 @@ export function Control({ ctx }: { ctx: Ctx }) {
   const peerChats = (chatList.data ?? []).filter(
     (m) => m.peer_name === peer || m.peer_node_id === ctx.peer?.record.node_id,
   );
+  const customPeerAlias = ctx.peer ? ctx.settings?.peer_aliases?.[ctx.peer.record.node_id]?.trim() : "";
+  const heroDeviceTitle = customPeerAlias || stats.data?.hostname || peer;
+
+  useEffect(() => {
+    setEditingName(false);
+  }, [ctx.peer?.record.node_id]);
+
+  const startRename = () => {
+    setNameDraft(customPeerAlias || stats.data?.hostname || peer);
+    setEditingName(true);
+  };
+
+  const submitRename = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!ctx.peer) return;
+    await ctx.renamePeer(ctx.peer.record.node_id, nameDraft.trim());
+    setEditingName(false);
+  };
   const refresh = () => {
     void stats.reload();
     void caps.reload();
@@ -274,7 +294,39 @@ export function Control({ ctx }: { ctx: Ctx }) {
             <div className="hero-device">
               <DeviceFrame kind={deviceKind} wallpaper={wallpaper.data || undefined} loading={online && wallpaper.loading} />
               <div className="hero-meta">
-                <h2 style={{ fontSize: 20, lineHeight: "26px" }}>{stats.data?.hostname || peer}</h2>
+                {editingName ? (
+                  <form className="row tight nowrap" onSubmit={submitRename}>
+                    <input
+                      className="field sm"
+                      style={{ width: 170 }}
+                      autoFocus
+                      maxLength={64}
+                      placeholder={peer}
+                      value={nameDraft}
+                      onChange={(e) => setNameDraft(e.target.value)}
+                    />
+                    <Btn type="submit" look="sm primary">
+                      Save
+                    </Btn>
+                    <Btn look="sm" onClick={() => setEditingName(false)}>
+                      Cancel
+                    </Btn>
+                  </form>
+                ) : (
+                  <div className="row tight nowrap">
+                    <h2 style={{ fontSize: 20, lineHeight: "26px" }}>{heroDeviceTitle}</h2>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      title="Rename device"
+                      aria-label="Rename device"
+                      style={{ padding: "4px 6px" }}
+                      onClick={startRename}
+                    >
+                      <Icon name="edit" size={14} />
+                    </button>
+                  </div>
+                )}
                 <span className="sub">
                   {stats.data ? `${stats.data.cpu_info} · ${stats.data.os}` : osName(ctx.peer.record.os)}
                 </span>
