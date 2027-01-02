@@ -460,6 +460,101 @@ pub async fn run_mirror_cli(
     ended
 }
 
+/// Receive a Standard Phone Mirror H.264 stream (MediaProjection on Android, zero USB debugging)
+/// over `koyuki.phone.screen.<id>`, invoking `on_meta(width, height)` and `on_frame(key, seq, h264)`.
+pub async fn run_standard_phone_mirror<FM, FF>(
+    client: IpcClient,
+    peer: String,
+    quality: Option<String>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+    mut on_meta: FM,
+    mut on_frame: FF,
+) -> Result<()>
+where
+    FM: FnMut(u32, u32) + Send,
+    FF: FnMut(bool, u32, &[u8]) + Send,
+{
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let target = crate::ipc::ensure_peer_online(&client, &peer).await?;
+    let seq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let stream_channel = format!("koyuki.phone.screen.{}-{seq}", std::process::id());
+
+    let ac = client.clone();
+    let ch = stream_channel.clone();
+    let mut accept_task = tokio::spawn(async move { ac.accept_stream(&ch).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    crate::send_phone_mirror_start_checked(&client, &target.record.node_id, &stream_channel, quality)
+        .await?;
+
+    let (_notice, mut ws) = tokio::select! {
+        _ = &mut stop_rx => {
+            accept_task.abort();
+            return Ok(());
+        }
+        res = tokio::time::timeout(Duration::from_secs(45), &mut accept_task) => {
+            res.context("timed out waiting for phone screen share approval")???
+        }
+    };
+
+    let mut pending: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut header_done = false;
+
+    loop {
+        let next = tokio::select! {
+            _ = &mut stop_rx => break,
+            frame = ws.next() => frame,
+        };
+        let Some(frame) = next else { break };
+        match frame? {
+            WsMessage::Binary(bytes) => {
+                pending.extend_from_slice(&bytes);
+                if !header_done {
+                    let Some(nl) = pending.iter().position(|&b| b == b'\n') else {
+                        if pending.len() > 4096 {
+                            return Err(anyhow!("malformed phone mirror header"));
+                        }
+                        continue;
+                    };
+                    let line = String::from_utf8_lossy(&pending[..nl]).trim().to_string();
+                    pending.drain(..=nl);
+                    let json_str = line
+                        .strip_prefix("ok ")
+                        .ok_or_else(|| anyhow!("unexpected phone mirror response: {line}"))?;
+                    let meta: serde_json::Value = serde_json::from_str(json_str)?;
+                    let w = meta["width"].as_u64().unwrap_or(720) as u32;
+                    let h = meta["height"].as_u64().unwrap_or(1280) as u32;
+                    on_meta(w, h);
+                    header_done = true;
+                }
+                while pending.len() >= 9 {
+                    let len = u32::from_be_bytes([pending[0], pending[1], pending[2], pending[3]]) as usize;
+                    if len == 0 || len > 8 * 1024 * 1024 {
+                        return Err(anyhow!("invalid phone mirror frame size ({len} bytes)"));
+                    }
+                    if pending.len() < 9 + len {
+                        break;
+                    }
+                    let flags = pending[4];
+                    let fseq = u32::from_be_bytes([pending[5], pending[6], pending[7], pending[8]]);
+                    let payload = pending[9..9 + len].to_vec();
+                    pending.drain(..9 + len);
+                    on_frame((flags & 1) != 0, fseq, &payload);
+                }
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    let _ = ws.close(None).await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

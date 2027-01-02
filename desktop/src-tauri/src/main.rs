@@ -3,7 +3,10 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use koyuki_ipc::PeerView;
-use koyukibridge::app::PhoneAppEntry;
+use koyukibridge::app::{
+    PhoneAppEntry, PhoneControlStatus, default_deck_pages_json, load_deck_pages_json,
+    save_deck_pages_json,
+};
 use koyukibridge::clip::{
     ClipHistoryEntry, clear_history_at, default_history_path, delete_history_item_at, load_history,
     pin_history_item_at,
@@ -17,8 +20,8 @@ use koyukibridge::notif::{
     ActiveCall, MirroredNotif, clear_notifs_at, default_notifs_path, load_active_calls,
     load_notifs, remove_notif_at,
 };
-use koyukibridge::photo::PhotoEntry;
-use koyukibridge::remote::MediaAction;
+use koyukibridge::photo::{PhotoAlbum, PhotoEntry};
+use koyukibridge::remote::{MediaAction, NowPlaying, collect_now_playing};
 use koyukibridge::rules::{AutomationRule, default_rules_path, load_rules_from, set_rule_enabled_at};
 use koyukibridge::sys::{BridgeCaps, PowerAction, SysStats};
 use serde::Serialize;
@@ -61,6 +64,33 @@ struct MirrorSlot {
 struct MirrorSessions {
     next_id: AtomicU64,
     active: Arc<Mutex<HashMap<String, MirrorSlot>>>,
+}
+
+#[derive(Default)]
+struct StandardPhoneMirrors {
+    next_id: AtomicU64,
+    active: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+}
+
+#[derive(Clone, Serialize)]
+struct PhoneMirrorMetaEvent {
+    id: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Serialize)]
+struct PhoneMirrorFrameEvent {
+    id: String,
+    key: bool,
+    seq: u32,
+    data: String,
+}
+
+#[derive(Clone, Serialize)]
+struct PhoneMirrorEndedEvent {
+    id: String,
+    error: Option<String>,
 }
 
 fn err_str(e: impl std::fmt::Display) -> String {
@@ -294,11 +324,198 @@ async fn launch_app(peer: String, alias: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn ring_peer(peer: String, seconds: u32) -> Result<(), String> {
+async fn ring_peer(peer: String, seconds: u32, sound: Option<String>) -> Result<(), String> {
     let client = build_ipc_client().map_err(err_str)?;
-    koyukibridge::send_ring_checked(&client, &peer, seconds)
+    koyukibridge::send_ring_with_sound_checked(&client, &peer, seconds, sound)
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_wallpaper(peer: String, max_dim: Option<u32>) -> Result<String, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    let bytes = koyukibridge::request_wallpaper_checked(&client, &peer, max_dim.unwrap_or(480))
+        .await
+        .map_err(err_str)?;
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(&bytes)))
+}
+
+#[tauri::command]
+async fn get_now_playing(peer: String) -> Result<NowPlaying, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::request_now_playing_checked(&client, &peer)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_local_now_playing() -> NowPlaying {
+    tokio::task::spawn_blocking(collect_now_playing)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn get_phone_controls(peer: String) -> Result<PhoneControlStatus, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::request_phone_control_status_checked(&client, &peer)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn set_phone_control(peer: String, action: String, value: Option<i32>) -> Result<(), String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::send_phone_control_checked(&client, &peer, &action, value)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn type_on_phone(peer: String, text: String) -> Result<(), String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::send_type_on_phone_checked(&client, &peer, &text)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+fn get_deck_pages() -> String {
+    load_deck_pages_json()
+}
+
+#[tauri::command]
+async fn save_deck_pages(pages_json: String, peer: Option<String>) -> Result<(), String> {
+    save_deck_pages_json(&pages_json).map_err(err_str)?;
+    if let Some(p) = peer
+        && !p.is_empty()
+        && let Ok(client) = build_ipc_client()
+    {
+        let _ = koyukibridge::send_deck_sync_checked(&client, &p, &pages_json).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn reset_deck_pages(peer: Option<String>) -> Result<String, String> {
+    let def = default_deck_pages_json();
+    save_deck_pages_json(&def).map_err(err_str)?;
+    if let Some(p) = peer
+        && !p.is_empty()
+        && let Ok(client) = build_ipc_client()
+    {
+        let _ = koyukibridge::send_deck_sync_checked(&client, &p, &def).await;
+    }
+    Ok(def)
+}
+
+#[tauri::command]
+async fn start_standard_phone_mirror(
+    window: tauri::Window,
+    sessions: tauri::State<'_, StandardPhoneMirrors>,
+    peer: String,
+    quality: Option<String>,
+) -> Result<String, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    let id = format!("pm-{}", sessions.next_id.fetch_add(1, Ordering::Relaxed) + 1);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    {
+        let mut map = sessions.active.lock().map_err(err_str)?;
+        // Replace any existing session cleanly.
+        for (_, tx) in map.drain() {
+            let _ = tx.send(());
+        }
+        map.insert(id.clone(), stop_tx);
+    }
+
+    let active_map = sessions.active.clone();
+    let sid = id.clone();
+    tokio::spawn(async move {
+        let win_meta = window.clone();
+        let id_meta = sid.clone();
+        let win_frame = window.clone();
+        let id_frame = sid.clone();
+        let res = koyukibridge::mirror::run_standard_phone_mirror(
+            client,
+            peer,
+            quality,
+            stop_rx,
+            move |width, height| {
+                let _ = win_meta.emit(
+                    "phone-mirror-meta",
+                    PhoneMirrorMetaEvent {
+                        id: id_meta.clone(),
+                        width,
+                        height,
+                    },
+                );
+            },
+            move |key, seq, h264| {
+                let _ = win_frame.emit(
+                    "phone-mirror-frame",
+                    PhoneMirrorFrameEvent {
+                        id: id_frame.clone(),
+                        key,
+                        seq,
+                        data: STANDARD.encode(h264),
+                    },
+                );
+            },
+        )
+        .await;
+        if let Ok(mut map) = active_map.lock() {
+            map.remove(&sid);
+        }
+        let _ = window.emit(
+            "phone-mirror-ended",
+            PhoneMirrorEndedEvent {
+                id: sid,
+                error: res.err().map(|e| format!("{e:#}")),
+            },
+        );
+    });
+
+    Ok(id)
+}
+
+#[tauri::command]
+fn stop_standard_phone_mirror(sessions: tauri::State<'_, StandardPhoneMirrors>, id: String) {
+    if let Ok(mut map) = sessions.active.lock()
+        && let Some(tx) = map.remove(&id)
+    {
+        let _ = tx.send(());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn send_phone_input(
+    peer: String,
+    action: String,
+    x: Option<i32>,
+    y: Option<i32>,
+    x2: Option<i32>,
+    y2: Option<i32>,
+    duration_ms: Option<u32>,
+    text: Option<String>,
+) -> Result<(), String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::send_phone_input_checked(
+        &client,
+        &peer,
+        &action,
+        x.unwrap_or(0),
+        y.unwrap_or(0),
+        x2.unwrap_or(0),
+        y2.unwrap_or(0),
+        duration_ms.unwrap_or(260),
+        text,
+    )
+    .await
+    .map_err(err_str)
 }
 
 #[tauri::command]
@@ -362,11 +579,53 @@ async fn send_call_action(peer: String, key: String, action: String) -> Result<(
 }
 
 #[tauri::command]
-async fn list_photos(peer: String, limit: usize, offset: usize) -> Result<Vec<PhotoEntry>, String> {
+async fn list_photo_albums(peer: String) -> Result<Vec<PhotoAlbum>, String> {
     let client = build_ipc_client().map_err(err_str)?;
-    koyukibridge::list_remote_photos_checked(&client, &peer, limit, offset)
+    koyukibridge::list_remote_photo_albums_checked(&client, &peer)
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+async fn list_photos(
+    peer: String,
+    limit: usize,
+    offset: usize,
+    album: Option<String>,
+) -> Result<Vec<PhotoEntry>, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    koyukibridge::list_remote_photos_in_album_checked(&client, &peer, limit, offset, album)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn photo_preview(peer: String, name: String, id: Option<String>) -> Result<String, String> {
+    let client = build_ipc_client().map_err(err_str)?;
+    let ext = std::path::Path::new(&name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/jpeg",
+    };
+    let seq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("koyuki-preview-{}-{seq}.{ext}", std::process::id()));
+    let res = koyukibridge::pull_remote_photo_checked(&client, &peer, &name, id, &tmp).await;
+    if let Err(err) = res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(err.to_string());
+    }
+    let bytes = tokio::fs::read(&tmp).await.map_err(err_str)?;
+    let _ = tokio::fs::remove_file(&tmp).await;
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
 }
 
 #[tauri::command]
@@ -497,10 +756,23 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(SshProxies::default())
         .manage(MirrorSessions::default())
+        .manage(StandardPhoneMirrors::default())
         .invoke_handler(tauri::generate_handler![
             list_peers,
             get_sys_stats,
             get_caps,
+            get_wallpaper,
+            get_now_playing,
+            get_local_now_playing,
+            get_phone_controls,
+            set_phone_control,
+            type_on_phone,
+            get_deck_pages,
+            save_deck_pages,
+            reset_deck_pages,
+            start_standard_phone_mirror,
+            stop_standard_phone_mirror,
+            send_phone_input,
             list_fs,
             drop_file,
             fs_mkdir,
@@ -527,9 +799,11 @@ fn main() {
             clear_notifs,
             list_active_calls,
             send_call_action,
+            list_photo_albums,
             list_photos,
             pull_photo,
             photo_thumb,
+            photo_preview,
             ssh_proxy_start,
             ssh_proxy_stop,
             ssh_proxy_list,
