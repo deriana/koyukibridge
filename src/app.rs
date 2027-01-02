@@ -214,10 +214,95 @@ pub fn notify_local(title: &str, body: &str) {
 }
 
 #[cfg(target_os = "windows")]
+const KOYUKI_TOAST_AUMID: &str = "Koyuki.Bridge";
+
+#[cfg(target_os = "windows")]
+const KOYUKI_TOAST_ICON_PNG: &[u8] = include_bytes!("../desktop/src-tauri/icons/icon.png");
+
+#[cfg(target_os = "windows")]
+fn ensure_windows_toast_aumid() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::Once;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let icon_path = koyuki_core::KoyukiPaths::detect()
+            .map(|p| p.root.join("koyuki-bridge-icon.png"))
+            .ok();
+        if let Some(ref path) = icon_path {
+            let needs_write = std::fs::metadata(path)
+                .map(|m| m.len() != KOYUKI_TOAST_ICON_PNG.len() as u64)
+                .unwrap_or(true);
+            if needs_write {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(path, KOYUKI_TOAST_ICON_PNG);
+            }
+        }
+
+        let wide = |s: &str| -> Vec<u16> {
+            OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        };
+        let subkey = wide(&format!("Software\\Classes\\AppUserModelId\\{KOYUKI_TOAST_AUMID}"));
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return;
+        }
+
+        let set_sz = |name: &str, val: &str| {
+            let k = wide(name);
+            let v = wide(val);
+            unsafe {
+                RegSetValueExW(
+                    hkey,
+                    k.as_ptr(),
+                    0,
+                    REG_SZ,
+                    v.as_ptr() as *const u8,
+                    (v.len() * std::mem::size_of::<u16>()) as u32,
+                );
+            }
+        };
+
+        set_sz("DisplayName", "Koyuki Bridge");
+        set_sz("IconBackgroundColor", "FF22303F");
+        if let Some(ref path) = icon_path
+            && let Some(s) = path.to_str()
+        {
+            set_sz("IconUri", s);
+        }
+        unsafe {
+            RegCloseKey(hkey);
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
 fn show_windows_toast(title: &str, body: &str) -> Result<()> {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
     use windows::core::HSTRING;
+
+    ensure_windows_toast_aumid();
 
     let xml_esc = |s: &str| {
         s.replace('&', "&amp;")
@@ -234,9 +319,7 @@ fn show_windows_toast(title: &str, body: &str) -> Result<()> {
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(payload))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
-    let app_id = HSTRING::from(
-        "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe",
-    );
+    let app_id = HSTRING::from(KOYUKI_TOAST_AUMID);
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&app_id)?;
     notifier.Show(&toast)?;
     Ok(())
