@@ -22,6 +22,8 @@ pub enum PowerAction {
     Lock,
     Unlock,
     Sleep,
+    Hibernate,
+    ScreenOff,
     Reboot,
     Shutdown,
 }
@@ -202,6 +204,8 @@ pub fn local_caps() -> BridgeCaps {
         "wallpaper",
         "power_lock",
         "power_sleep",
+        "power_hibernate",
+        "power_screen_off",
         "power_reboot",
         "power_shutdown",
         "wol",
@@ -284,53 +288,149 @@ pub fn build_wol_packet(mac: &str) -> Result<[u8; 102]> {
     Ok(pkt)
 }
 
-/// Broadcast a Wake-on-LAN magic packet over UDP port 9.
+/// Broadcast a Wake-on-LAN magic packet over UDP ports 9 and 7.
 pub fn send_wol(mac: &str, broadcast: Option<&str>) -> Result<()> {
     let pkt = build_wol_packet(mac)?;
     let target = broadcast.unwrap_or("255.255.255.255");
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.set_broadcast(true)?;
-    sock.send_to(&pkt, (target, 9))
-        .with_context(|| format!("failed to send WoL packet to {target}:9"))?;
+    let mut sent = 0usize;
+    let mut last_err = None;
+    for port in [9u16, 7u16] {
+        match sock.send_to(&pkt, (target, port)) {
+            Ok(_) => sent += 1,
+            Err(e) => last_err = Some(e),
+        }
+        if target != "255.255.255.255" {
+            let _ = sock.send_to(&pkt, ("255.255.255.255", port));
+        }
+    }
+    if sent == 0 {
+        return Err(anyhow!(
+            "failed to send WoL packet to {target}: {:?}",
+            last_err
+        ));
+    }
     info!(mac = %mac, broadcast = %target, "sent Wake-on-LAN magic packet");
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_turn_screen_off() -> Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, PostMessageW, SC_MONITORPOWER, WM_SYSCOMMAND,
+    };
+    let ok = unsafe { PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(anyhow!("PostMessageW(SC_MONITORPOWER) failed"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_modern_standby() -> bool {
+    use windows_sys::Win32::System::Power::{GetPwrCapabilities, SYSTEM_POWER_CAPABILITIES};
+    let mut caps: SYSTEM_POWER_CAPABILITIES = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetPwrCapabilities(&mut caps) };
+    ok && caps.AoAc && !caps.SystemS3
+}
+
+#[cfg(target_os = "windows")]
+fn windows_suspend(hibernate: bool) -> Result<()> {
+    use windows_sys::Win32::System::Power::SetSuspendState;
+    if !hibernate && windows_modern_standby() {
+        return windows_turn_screen_off();
+    }
+    let ok = unsafe { SetSuspendState(hibernate, false, false) };
+    if ok {
+        Ok(())
+    } else if !hibernate {
+        warn!("SetSuspendState(sleep) returned false — falling back to display off");
+        windows_turn_screen_off()
+    } else {
+        Err(anyhow!("Windows Hibernate failed (check if hibernation is enabled via powercfg /h on)"))
+    }
 }
 
 /// Execute an allowlisted local power action.
 pub fn execute_power_action(action: PowerAction) -> Result<()> {
     #[cfg(target_os = "windows")]
-    let (cmd, args): (&str, &[&str]) = match action {
-        PowerAction::Lock => ("rundll32.exe", &["user32.dll,LockWorkStation"]),
-        PowerAction::Unlock => {
-            return Err(anyhow!(
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        match action {
+            PowerAction::Lock => {
+                let status = std::process::Command::new("rundll32.exe")
+                    .arg("user32.dll,LockWorkStation")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(anyhow!("lock command exited with {status}"))
+                }
+            }
+            PowerAction::Unlock => Err(anyhow!(
                 "unlock action is not supported on Windows due to OS lock screen security"
-            ));
+            )),
+            PowerAction::Sleep => windows_suspend(false),
+            PowerAction::Hibernate => windows_suspend(true),
+            PowerAction::ScreenOff => windows_turn_screen_off(),
+            PowerAction::Reboot => {
+                std::process::Command::new("shutdown.exe")
+                    .args(["/r", "/t", "3"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()?;
+                Ok(())
+            }
+            PowerAction::Shutdown => {
+                std::process::Command::new("shutdown.exe")
+                    .args(["/s", "/t", "3"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()?;
+                Ok(())
+            }
         }
-        PowerAction::Sleep => ("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"]),
-        PowerAction::Reboot => ("shutdown", &["/r", "/t", "3"]),
-        PowerAction::Shutdown => ("shutdown", &["/s", "/t", "3"]),
-    };
+    }
 
     #[cfg(target_os = "linux")]
-    let (cmd, args): (&str, &[&str]) = match action {
-        PowerAction::Lock => ("loginctl", &["lock-session"]),
-        PowerAction::Unlock => ("loginctl", &["unlock-session"]),
-        PowerAction::Sleep => ("systemctl", &["suspend"]),
-        PowerAction::Reboot => ("systemctl", &["reboot"]),
-        PowerAction::Shutdown => ("systemctl", &["poweroff"]),
-    };
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    return Err(anyhow!("power action {action:?} unsupported on this OS"));
-
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
+        if matches!(action, PowerAction::ScreenOff) {
+            let ok = std::process::Command::new("hyprctl")
+                .args(["dispatch", "dpms", "off"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+                || std::process::Command::new("xset")
+                    .args(["dpms", "force", "off"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+            return if ok {
+                Ok(())
+            } else {
+                Err(anyhow!("screen_off failed (requires hyprctl or xset)"))
+            };
+        }
+        let (cmd, args): (&str, &[&str]) = match action {
+            PowerAction::Lock => ("loginctl", &["lock-session"]),
+            PowerAction::Unlock => ("loginctl", &["unlock-session"]),
+            PowerAction::Sleep => ("systemctl", &["suspend"]),
+            PowerAction::Hibernate => ("systemctl", &["hibernate"]),
+            PowerAction::Reboot => ("systemctl", &["reboot"]),
+            PowerAction::Shutdown => ("systemctl", &["poweroff"]),
+            PowerAction::ScreenOff => unreachable!(),
+        };
         let status = std::process::Command::new(cmd).args(args).status()?;
         if !status.success() {
             return Err(anyhow!("power command `{cmd}` exited with {status}"));
         }
         Ok(())
     }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    return Err(anyhow!("power action {action:?} unsupported on this OS"));
 }
 
 fn query_nvidia_gpu() -> Option<String> {

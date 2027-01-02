@@ -186,6 +186,7 @@ export interface BridgeSettings {
   device_name: string | null;
   device_kind: string | null;
   peer_aliases: Record<string, string>;
+  peer_wol_macs: Record<string, string[]>;
 }
 
 export type AutomationRule = {

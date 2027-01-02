@@ -294,7 +294,12 @@ pub async fn request_sys_stats_checked(client: &IpcClient, peer: &str) -> Result
 
 pub async fn request_caps_checked(client: &IpcClient, peer: &str) -> Result<BridgeCaps> {
     let target = ensure_peer_online(client, peer).await?;
-    request_caps(client, &target.record.node_id).await
+    let caps = request_caps(client, &target.record.node_id).await?;
+    if !caps.wol_targets.is_empty() {
+        let macs: Vec<String> = caps.wol_targets.iter().map(|t| t.mac.clone()).collect();
+        config::record_peer_wol_macs(&target.record.node_id, &macs);
+    }
+    Ok(caps)
 }
 
 pub async fn request_wallpaper_checked(
@@ -349,6 +354,8 @@ pub async fn send_power_checked(
         PowerAction::Lock => "Lock screen",
         PowerAction::Unlock => "Unlock screen",
         PowerAction::Sleep => "Sleep",
+        PowerAction::Hibernate => "Hibernate",
+        PowerAction::ScreenOff => "Screen off",
         PowerAction::Reboot => "Restart",
         PowerAction::Shutdown => "Shut down",
     };

@@ -34,6 +34,8 @@ enum PowerArg {
     Lock,
     Unlock,
     Sleep,
+    Hibernate,
+    ScreenOff,
     Reboot,
     Shutdown,
 }
@@ -44,6 +46,8 @@ impl From<PowerArg> for PowerAction {
             PowerArg::Lock => Self::Lock,
             PowerArg::Unlock => Self::Unlock,
             PowerArg::Sleep => Self::Sleep,
+            PowerArg::Hibernate => Self::Hibernate,
+            PowerArg::ScreenOff => Self::ScreenOff,
             PowerArg::Reboot => Self::Reboot,
             PowerArg::Shutdown => Self::Shutdown,
         }

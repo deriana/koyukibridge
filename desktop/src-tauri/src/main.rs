@@ -204,6 +204,8 @@ async fn send_power(peer: String, action: String) -> Result<(), String> {
         "lock" => PowerAction::Lock,
         "unlock" => PowerAction::Unlock,
         "sleep" => PowerAction::Sleep,
+        "hibernate" => PowerAction::Hibernate,
+        "screen_off" => PowerAction::ScreenOff,
         "reboot" => PowerAction::Reboot,
         "shutdown" => PowerAction::Shutdown,
         other => return Err(format!("unsupported UI action: {other}")),
@@ -212,6 +214,65 @@ async fn send_power(peer: String, action: String) -> Result<(), String> {
     koyukibridge::send_power_checked(&client, &peer, parsed)
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+async fn wake_peer(node_id: String, peer_name: String) -> Result<String, String> {
+    let settings = load_settings();
+    let macs = settings
+        .peer_wol_macs
+        .get(&node_id)
+        .cloned()
+        .unwrap_or_default();
+    if macs.is_empty() {
+        return Err(format!(
+            "No saved MAC address for {peer_name} yet. Connect once while it is online first."
+        ));
+    }
+    let mut local_ok = 0usize;
+    for mac in &macs {
+        if koyukibridge::sys::send_wol(mac, None).is_ok() {
+            local_ok += 1;
+        }
+    }
+    let mut relayed = 0usize;
+    if let Ok(client) = build_ipc_client()
+        && let Ok(peers) = client.peers().await
+    {
+        for p in peers {
+            if p.record.node_id != node_id && p.presence.state == "online" {
+                for mac in &macs {
+                    if koyukibridge::send_wol_checked(&client, &p.record.node_id, mac, None)
+                        .await
+                        .is_ok()
+                    {
+                        relayed += 1;
+                    }
+                }
+            }
+        }
+    }
+    if local_ok == 0 && relayed == 0 {
+        return Err(format!("Failed to send Wake-on-LAN to {peer_name}"));
+    }
+    koyukibridge::timeline::record_event(
+        "power",
+        "out",
+        &node_id,
+        &peer_name,
+        "Wake PC (WoL)",
+        format!(
+            "Sent Wake-on-LAN to {peer_name}{}",
+            if relayed > 0 { " (LAN + relay)" } else { " (LAN)" }
+        ),
+        None,
+        None,
+    );
+    Ok(if relayed > 0 {
+        format!("Wake-on-LAN sent to {peer_name} (LAN + relay)")
+    } else {
+        format!("Wake-on-LAN sent to {peer_name} (LAN)")
+    })
 }
 
 #[tauri::command]
@@ -910,6 +971,7 @@ fn main() {
             take_screenshot,
             send_media,
             send_power,
+            wake_peer,
             list_chat_messages,
             send_chat_note,
             clear_chat,

@@ -176,14 +176,29 @@ export function Control({ ctx }: { ctx: Ctx }) {
       void chatList.reload();
     }
   };
-  const confirmPower = async (action: "sleep" | "reboot" | "shutdown", label: string) => {
+  const confirmPower = async (action: "sleep" | "hibernate" | "reboot" | "shutdown", label: string) => {
     const ok = await confirm(`${label} ${peer} now?`, {
       title: `${label} PC`,
-      kind: action === "sleep" ? "info" : "warning",
+      kind: action === "sleep" || action === "hibernate" ? "info" : "warning",
       okLabel: label,
     });
     if (ok) await run("send_power", { peer, action }, `Sent ${label} to ${peer}`);
   };
+  const wakeOfflinePeer = async () => {
+    if (!ctx.peer) return;
+    try {
+      const msg = await invoke<string>("wake_peer", {
+        nodeId: ctx.peer.record.node_id,
+        peerName: heroDeviceTitle,
+      });
+      ctx.notify("ok", msg);
+      void timelineList.reload();
+    } catch (err) {
+      ctx.notify("err", String(err));
+    }
+  };
+  const savedWolMacs = ctx.peer ? ctx.settings?.peer_wol_macs?.[ctx.peer.record.node_id] ?? [] : [];
+  const hasWol = savedWolMacs.length > 0;
   const peerChats = (chatList.data ?? []).filter(
     (m) => m.peer_name === peer || m.peer_node_id === ctx.peer?.record.node_id,
   );
@@ -193,6 +208,12 @@ export function Control({ ctx }: { ctx: Ctx }) {
   useEffect(() => {
     setEditingName(false);
   }, [ctx.peer?.record.node_id]);
+
+  useEffect(() => {
+    if (caps.data && ctx.peer && savedWolMacs.length === 0) {
+      ctx.reloadSettings();
+    }
+  }, [caps.data, ctx.peer?.record.node_id]);
 
   const startRename = () => {
     setNameDraft(customPeerAlias || stats.data?.hostname || peer);
@@ -341,6 +362,16 @@ export function Control({ ctx }: { ctx: Ctx }) {
                     <span className={`badge ${s?.batteryTone === "err" ? "t-err" : "t-ok"}`}>
                       {`${stats.data.battery_percent}%`}
                     </span>
+                  )}
+                  {!online && !isPhone && (
+                    <Btn
+                      icon="bolt"
+                      look={hasWol ? "sm primary" : "sm"}
+                      disabled={!hasWol}
+                      onClick={() => void wakeOfflinePeer()}
+                    >
+                      {hasWol ? "Wake PC (WoL)" : "Wake PC (connect once first)"}
+                    </Btn>
                   )}
                 </div>
               </div>
@@ -498,10 +529,28 @@ export function Control({ ctx }: { ctx: Ctx }) {
                       type="button"
                       className="qa-tile"
                       disabled={!online}
+                      onClick={() => run("send_power", { peer, action: "screen_off" }, `Turned off display on ${peer}`)}
+                    >
+                      <Icon name="desktop_windows" size={20} className="accent" />
+                      <span className="qa-label">Screen off</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="qa-tile"
+                      disabled={!online}
                       onClick={() => void confirmPower("sleep", "Sleep")}
                     >
                       <Icon name="bolt" size={20} className="accent" />
                       <span className="qa-label">Sleep PC</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="qa-tile"
+                      disabled={!online}
+                      onClick={() => void confirmPower("hibernate", "Hibernate")}
+                    >
+                      <Icon name="bolt" size={20} className="sub" />
+                      <span className="qa-label">Hibernate</span>
                     </button>
                     <button
                       type="button"

@@ -27,6 +27,9 @@ pub struct BridgeSettings {
     /// Custom display nicknames for paired peers, keyed by `node_id`.
     #[serde(default)]
     pub peer_aliases: HashMap<String, String>,
+    /// Learned Wake-on-LAN MAC addresses for paired peers, keyed by `node_id`.
+    #[serde(default)]
+    pub peer_wol_macs: HashMap<String, Vec<String>>,
 }
 
 impl Default for BridgeSettings {
@@ -47,6 +50,7 @@ impl Default for BridgeSettings {
             device_name: None,
             device_kind: None,
             peer_aliases: HashMap::new(),
+            peer_wol_macs: HashMap::new(),
         }
     }
 }
@@ -75,6 +79,30 @@ pub fn save_settings_to(path: &Path, settings: &BridgeSettings) -> Result<()> {
     let body = toml::to_string_pretty(settings)?;
     std::fs::write(path, body)
         .with_context(|| format!("failed to write bridge config {}", path.display()))
+}
+
+/// Persist learned WoL MAC addresses for `node_id` in `bridge.toml` when changed.
+pub fn record_peer_wol_macs(node_id: &str, macs: &[String]) {
+    if cfg!(test) || node_id.trim().is_empty() || macs.is_empty() {
+        return;
+    }
+    let mut clean: Vec<String> = Vec::new();
+    for m in macs {
+        let norm = m.trim().replace('-', ":").to_ascii_uppercase();
+        if crate::sys::build_wol_packet(&norm).is_ok() && !clean.contains(&norm) {
+            clean.push(norm);
+        }
+    }
+    if clean.is_empty() {
+        return;
+    }
+    let path = default_config_path();
+    let mut settings = load_settings_from(&path);
+    if settings.peer_wol_macs.get(node_id) == Some(&clean) {
+        return;
+    }
+    settings.peer_wol_macs.insert(node_id.to_string(), clean);
+    let _ = save_settings_to(&path, &settings);
 }
 
 pub fn apply_setting_kv(settings: &mut BridgeSettings, key: &str, value: &str) -> Result<()> {
