@@ -1,6 +1,6 @@
 <img src="assets/logo/koyukibridge.svg" width="96" alt="">
 
-# Koyuki Bridge (`koyukibridge`)
+# Koyuki Lynk (`koyukibridge`)
 
 Penghubung antar perangkat untuk **Koyuki Ecosystem**: clipboard dan OTP, kirim file, foto, screenshot, kontrol media, statistik sistem, dan SSH, antara **Windows** dan **Linux (Arch/Hyprland)**.
 
@@ -110,7 +110,7 @@ Trigger: `lan_connected`, `otp_received`, `drop_received`. Aksi: `notify` (`titl
 | Project | Description |
 | --- | --- |
 | **[Koyuki](https://github.com/deriana/koyuki)** | Core P2P networking & multi-device mesh engine (`koyukid`) |
-| **[Koyuki Bridge](https://github.com/deriana/koyukibridge)** | Clipboard, files, remote control and SSH between devices *(this repo)* |
+| **[Koyuki Lynk](https://github.com/deriana/koyukibridge)** | Clipboard, files, remote control and SSH between devices *(this repo)* |
 | **[Koyuki Shell](https://github.com/deriana/koyukishell)** | Hyprland desktop shell built with Quickshell |
 | **[KoyukiPlay](https://github.com/deriana/koyukiplay)** | Native C++20 media playback & SIMD audio DSP engine |
 | **[KoyukiWatch](https://github.com/deriana/koyukiwatch)** | Local & multi-source desktop media app |
