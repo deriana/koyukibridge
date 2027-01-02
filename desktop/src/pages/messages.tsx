@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { Ctx, MirroredNotif } from "../types";
+import type { ChatMessage, Ctx, MirroredNotif } from "../types";
 import { Btn, Icon, PageHead, SkeletonRows, formatTime, useLoad } from "../ui";
 
 interface Conversation {
@@ -21,6 +21,7 @@ interface Conversation {
 
 export function Messages({ ctx }: { ctx: Ctx }) {
   const list = useLoad(true, () => invoke<MirroredNotif[]>("list_notifs", { limit: 100 }), []);
+  const deviceChats = useLoad(true, () => invoke<ChatMessage[]>("list_chat_messages", { limit: 100 }), []);
   const [appFilter, setAppFilter] = useState("All");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string>("");
@@ -28,20 +29,65 @@ export function Messages({ ctx }: { ctx: Ctx }) {
   const [sending, setSending] = useState(false);
 
   useEffect(() => {
-    const timer = window.setInterval(() => void list.reload(), 3000);
+    const timer = window.setInterval(() => {
+      void list.reload();
+      void deviceChats.reload();
+    }, 3000);
     return () => window.clearInterval(timer);
-  }, [list.reload]);
+  }, [list.reload, deviceChats.reload]);
 
   const apps = useMemo(() => {
-    const set = new Set<string>();
+    const set = new Set<string>(["Device Chat"]);
     for (const n of list.data ?? []) {
       if (n.app) set.add(n.app);
     }
-    return ["All", ...Array.from(set).sort()];
+    return ["All", ...Array.from(set).sort((a, b) => (a === "Device Chat" ? -1 : b === "Device Chat" ? 1 : a.localeCompare(b)))];
   }, [list.data]);
 
   const conversations = useMemo<Conversation[]>(() => {
     const byId = new Map<string, Conversation>();
+    // Include Device Chat threads (PC <-> Phone/Laptop direct chat)
+    const chatByPeer = new Map<string, ChatMessage[]>();
+    for (const cm of deviceChats.data ?? []) {
+      const key = cm.peer_node_id || cm.peer_name;
+      const arr = chatByPeer.get(key) ?? [];
+      arr.push(cm);
+      chatByPeer.set(key, arr);
+    }
+    if (ctx.peer) {
+      const key = ctx.peer.record.node_id;
+      if (!chatByPeer.has(key)) chatByPeer.set(key, []);
+    }
+    for (const [peerKey, msgs] of chatByPeer.entries()) {
+      const peerMatch = ctx.peers.find((p) => p.record.node_id === peerKey || p.record.name === peerKey);
+      const peerName = peerMatch?.record.name ?? msgs[0]?.peer_name ?? peerKey;
+      const peerNodeId = peerMatch?.record.node_id ?? msgs[0]?.peer_node_id ?? peerKey;
+      const sorted = [...msgs].sort((a, b) => a.ts_ms - b.ts_ms);
+      const last = sorted[sorted.length - 1];
+      byId.set(`chat:${peerNodeId}`, {
+        id: `chat:${peerNodeId}`,
+        sender: `${peerName}`,
+        app: "Device Chat",
+        fromNodeId: peerNodeId,
+        fromName: peerName,
+        latestKey: "__device_chat__",
+        latestTs: last?.ts_ms ?? Date.now(),
+        latestBody: last ? `${last.outgoing ? "You: " : ""}${last.text}` : "Send a quick note to your device",
+        canReply: true,
+        messages: sorted.map((m) => ({
+          key: m.id,
+          app: "Device Chat",
+          package: "koyuki.chat",
+          title: m.outgoing ? "You" : m.peer_name,
+          body: m.text,
+          category: "chat",
+          can_reply: true,
+          ts_ms: m.ts_ms,
+          from_node_id: m.peer_node_id,
+          from_name: m.outgoing ? "You" : m.peer_name,
+        })),
+      });
+    }
     for (const n of list.data ?? []) {
       const sender = n.title?.trim() || n.app;
       const id = `${n.from_node_id}:${n.app}:${sender}`;
@@ -94,14 +140,18 @@ export function Messages({ ctx }: { ctx: Ctx }) {
     if (!active || !reply.trim() || sending) return;
     setSending(true);
     try {
-      const ok = await ctx.run(
-        "reply_notif",
-        { peer: active.fromNodeId, key: active.latestKey, text: reply.trim() },
-        `Replied to ${active.sender} via ${active.app}`,
-      );
+      const ok =
+        active.app === "Device Chat"
+          ? await ctx.run("send_chat_note", { peer: active.fromName, text: reply.trim() }, `Sent to ${active.fromName}`)
+          : await ctx.run(
+              "reply_notif",
+              { peer: active.fromNodeId, key: active.latestKey, text: reply.trim() },
+              `Replied to ${active.sender} via ${active.app}`,
+            );
       if (ok) {
         setReply("");
         await list.reload();
+        await deviceChats.reload();
       }
     } finally {
       setSending(false);
@@ -204,14 +254,26 @@ export function Messages({ ctx }: { ctx: Ctx }) {
               </div>
 
               <div className="msg-bubbles">
-                {active.messages.map((m) => (
-                  <div key={`${m.key}-${m.ts_ms}`} className="msg-bubble">
-                    <div>{m.body || m.title}</div>
-                    <div className="sub" style={{ fontSize: 11, marginTop: 4 }}>
-                      {formatTime(m.ts_ms)}
+                {active.messages.length === 0 ? (
+                  <div className="empty">No messages yet. Type below to send a note directly to this device.</div>
+                ) : (
+                  active.messages.map((m) => (
+                    <div
+                      key={`${m.key}-${m.ts_ms}`}
+                      className="msg-bubble"
+                      style={
+                        m.from_name === "You"
+                          ? { alignSelf: "flex-end", background: "var(--secondary-box)", borderColor: "var(--primary)" }
+                          : undefined
+                      }
+                    >
+                      <div>{m.body || m.title}</div>
+                      <div className="sub" style={{ fontSize: 11, marginTop: 4 }}>
+                        {`${m.from_name === "You" ? "You · " : ""}${formatTime(m.ts_ms)}`}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
 
               <form className="row nowrap" onSubmit={sendReply} style={{ paddingTop: 8, borderTop: "1px solid var(--line)" }}>

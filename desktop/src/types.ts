@@ -81,6 +81,15 @@ export interface DeckPage {
   tiles: DeckTile[];
 }
 
+export interface ChatMessage {
+  id: string;
+  peer_node_id: string;
+  peer_name: string;
+  text: string;
+  ts_ms: number;
+  outgoing: boolean;
+}
+
 export interface PhotoAlbum {
   name: string;
   count: number;
@@ -218,6 +227,7 @@ export interface Ctx {
   track: (name: string, direction: Transfer["direction"], job: () => Promise<number>) => Promise<boolean>;
   sendFiles: (paths: string[]) => Promise<void>;
   pickAndSend: () => Promise<void>;
+  pickAndSendFolder: () => Promise<void>;
   shot: Shot | null;
   setShot: (shot: Shot) => void;
   openPhoneMirror: () => void;

@@ -185,6 +185,11 @@ export default function App() {
     if (picked) await sendFiles(Array.isArray(picked) ? picked : [picked]);
   };
 
+  const pickAndSendFolder = async () => {
+    const picked = await open({ multiple: false, directory: true });
+    if (typeof picked === "string") await sendFiles([picked]);
+  };
+
   const peer = peers.find((p) => p.record.name === name) ?? null;
   const peerDeviceKind = inferDeviceKind(peer);
   const isPhone = peerDeviceKind === "phone";
@@ -222,6 +227,7 @@ export default function App() {
     track,
     sendFiles,
     pickAndSend,
+    pickAndSendFolder,
     shot,
     setShot,
     openPhoneMirror: () => {

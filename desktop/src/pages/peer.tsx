@@ -3,8 +3,9 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import type { IconName } from "../icons";
-import type { BridgeCaps, Ctx, MirrorView, MirroredNotif, NowPlaying, PhoneAppEntry, PhoneControlStatus, SysStats } from "../types";
+import type { BridgeCaps, ChatMessage, Ctx, MirrorView, MirroredNotif, NowPlaying, PhoneAppEntry, PhoneControlStatus, SysStats } from "../types";
 import {
   Btn,
   DeviceFrame,
@@ -106,11 +107,17 @@ export function Control({ ctx }: { ctx: Ctx }) {
     () => invoke<MirroredNotif[]>("list_notifs", { limit: 4 }).catch(() => [] as MirroredNotif[]),
     [ctx.name, ctx.isPhone],
   );
+  const chatList = useLoad(
+    true,
+    () => invoke<ChatMessage[]>("list_chat_messages", { limit: 40 }).catch(() => [] as ChatMessage[]),
+    [ctx.name],
+  );
 
   const [url, setUrl] = useState("");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [phoneText, setPhoneText] = useState("");
+  const [chatText, setChatText] = useState("");
   const [ringSound, setRingSound] = useState("default");
   const [ringing, setRinging] = useState(false);
   const ringTimer = useRef<number | null>(null);
@@ -121,9 +128,10 @@ export function Control({ ctx }: { ctx: Ctx }) {
       if (online) void peerMedia.reload();
       void localMedia.reload();
       if (isPhone) void recentNotifs.reload();
+      void chatList.reload();
     }, 5000);
     return () => window.clearInterval(t);
-  }, [online, isPhone, peerMedia.reload, localMedia.reload, recentNotifs.reload]);
+  }, [online, isPhone, peerMedia.reload, localMedia.reload, recentNotifs.reload, chatList.reload]);
 
   useEffect(() => {
     return () => {
@@ -150,6 +158,26 @@ export function Control({ ctx }: { ctx: Ctx }) {
       setPhoneText("");
     }
   };
+  const sendChat = async (e: FormEvent) => {
+    e.preventDefault();
+    const clean = chatText.trim();
+    if (!clean || !peer) return;
+    if (await run("send_chat_note", { peer, text: clean }, `Sent note to ${peer}`)) {
+      setChatText("");
+      void chatList.reload();
+    }
+  };
+  const confirmPower = async (action: "sleep" | "reboot" | "shutdown", label: string) => {
+    const ok = await confirm(`${label} ${peer} now?`, {
+      title: `${label} PC`,
+      kind: action === "sleep" ? "info" : "warning",
+      okLabel: label,
+    });
+    if (ok) await run("send_power", { peer, action }, `Sent ${label} to ${peer}`);
+  };
+  const peerChats = (chatList.data ?? []).filter(
+    (m) => m.peer_name === peer || m.peer_node_id === ctx.peer?.record.node_id,
+  );
   const refresh = () => {
     void stats.reload();
     void caps.reload();
@@ -221,6 +249,9 @@ export function Control({ ctx }: { ctx: Ctx }) {
       >
         <Btn icon="refresh" disabled={!online || stats.loading} onClick={refresh}>
           {stats.loading ? "Refreshing..." : "Refresh"}
+        </Btn>
+        <Btn icon="folder_open" disabled={!online} onClick={ctx.pickAndSendFolder}>
+          Send folder
         </Btn>
         <Btn icon="upload_file" look="primary" disabled={!online} onClick={ctx.pickAndSend}>
           Drop file
@@ -342,6 +373,10 @@ export function Control({ ctx }: { ctx: Ctx }) {
                       <Icon name="upload_file" size={20} className="accent" />
                       <span className="qa-label">Send files</span>
                     </button>
+                    <button type="button" className="qa-tile" disabled={!online} onClick={ctx.pickAndSendFolder}>
+                      <Icon name="folder_open" size={20} className="accent" />
+                      <span className="qa-label">Send folder</span>
+                    </button>
                     <button
                       type="button"
                       className={`qa-tile ${ringing ? "active" : ""}`}
@@ -374,6 +409,10 @@ export function Control({ ctx }: { ctx: Ctx }) {
                       <Icon name="upload_file" size={20} className="accent" />
                       <span className="qa-label">Send files</span>
                     </button>
+                    <button type="button" className="qa-tile" disabled={!online} onClick={ctx.pickAndSendFolder}>
+                      <Icon name="folder_open" size={20} className="accent" />
+                      <span className="qa-label">Send folder</span>
+                    </button>
                     {showLock && (
                       <button
                         type="button"
@@ -396,6 +435,33 @@ export function Control({ ctx }: { ctx: Ctx }) {
                         <span className="qa-label">Unlock</span>
                       </button>
                     )}
+                    <button
+                      type="button"
+                      className="qa-tile"
+                      disabled={!online}
+                      onClick={() => void confirmPower("sleep", "Sleep")}
+                    >
+                      <Icon name="bolt" size={20} className="accent" />
+                      <span className="qa-label">Sleep PC</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="qa-tile"
+                      disabled={!online}
+                      onClick={() => void confirmPower("reboot", "Restart")}
+                    >
+                      <Icon name="restart_alt" size={20} className="t-warn" />
+                      <span className="qa-label">Restart PC</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="qa-tile"
+                      disabled={!online}
+                      onClick={() => void confirmPower("shutdown", "Shut down")}
+                    >
+                      <Icon name="stop" size={20} className="t-err" />
+                      <span className="qa-label">Shut down</span>
+                    </button>
                     <button
                       type="button"
                       className={`qa-tile ${ringing ? "active" : ""}`}
@@ -570,6 +636,48 @@ export function Control({ ctx }: { ctx: Ctx }) {
                   </section>
                 </>
               )}
+
+              <section className="card">
+                <div className="between">
+                  <h2>Chat</h2>
+                  {isPhone && (
+                    <Btn look="sm link" onClick={() => ctx.go("messages")}>
+                      Open
+                    </Btn>
+                  )}
+                </div>
+                {peerChats.length > 0 ? (
+                  <div className="stack" style={{ gap: 6, maxHeight: 160, overflowY: "auto" }}>
+                    {peerChats.slice(-4).map((m) => (
+                      <div key={m.id} className="tile" style={{ padding: "8px 10px" }}>
+                        <div className="between">
+                          <span className={`sub ${m.outgoing ? "accent" : ""}`}>
+                            {m.outgoing ? "You" : m.peer_name}
+                          </span>
+                          <span className="sub" style={{ fontSize: 11 }}>
+                            {formatTime(m.ts_ms)}
+                          </span>
+                        </div>
+                        <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{m.text}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="sub">{`Send quick notes or links directly between this PC and ${peer}.`}</span>
+                )}
+                <form className="row nowrap" onSubmit={sendChat}>
+                  <input
+                    className="field"
+                    disabled={!online}
+                    placeholder={online ? `Message ${peer}...` : "When connected"}
+                    value={chatText}
+                    onChange={(e) => setChatText(e.target.value)}
+                  />
+                  <Btn type="submit" look="primary" disabled={!online || !chatText.trim()}>
+                    Send
+                  </Btn>
+                </form>
+              </section>
 
               <section className="card">
                 <h2>Handoff & notify</h2>

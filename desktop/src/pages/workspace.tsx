@@ -75,6 +75,9 @@ export function Files({ ctx }: { ctx: Ctx }) {
         <Btn icon="refresh" disabled={!online || list.loading} onClick={list.reload}>
           Refresh
         </Btn>
+        <Btn icon="folder_open" disabled={!online} onClick={ctx.pickAndSendFolder}>
+          Send folder
+        </Btn>
         <Btn icon="upload_file" look="primary" disabled={!online} onClick={ctx.pickAndSend}>
           Drop file
         </Btn>
